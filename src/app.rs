@@ -1,0 +1,1011 @@
+//! Главное окно приложения: список сохранённых сессий, быстрое подключение,
+//! импорт из командной строки, настройки.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gtk::gio;
+use gtk::glib;
+use gtk::prelude::*;
+
+use crate::args::parse_command;
+use crate::connect::{self, SpawnedConnection};
+use crate::editor::Editor;
+use crate::model::{PasswordStorage, SessionProfile};
+use crate::store;
+use crate::widgets;
+
+/// Состояние приложения: окно, список сессий и активные подключения.
+pub struct App {
+    window: gtk::ApplicationWindow,
+    sessions: RefCell<Vec<SessionProfile>>,
+    connections: RefCell<Vec<SpawnedConnection>>,
+    list: gtk::ListBox,
+    /// Идентификаторы профилей, отображаемых в списке (в порядке строк).
+    row_ids: RefCell<Vec<String>>,
+    subtitle: gtk::Label,
+    filter: RefCell<String>,
+    settings: RefCell<store::Settings>,
+    /// Ошибка загрузки сессий (показывается после открытия окна).
+    load_error: RefCell<Option<String>>,
+}
+
+impl App {
+    /// Создаёт главное окно. Возвращает управление после `present()`.
+    pub fn new(app: &gtk::Application) -> Rc<App> {
+        let window = gtk::ApplicationWindow::builder()
+            .title("RustDP")
+            .application(app)
+            .default_width(760)
+            .default_height(540)
+            .icon_name("preferences-system-network")
+            .build();
+
+        // --- Заголовок -------------------------------------------------------
+        let header = gtk::HeaderBar::new();
+
+        let title_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::Center)
+            .build();
+        let title = gtk::Label::builder()
+            .label("RustDP")
+            .css_classes(["title-4"])
+            .build();
+        let subtitle = gtk::Label::builder()
+            .label("")
+            .css_classes(["dim-label", "caption"])
+            .build();
+        title_box.append(&title);
+        title_box.append(&subtitle);
+        header.set_title_widget(Some(&title_box));
+
+        let new_btn = gtk::Button::builder()
+            .label("Новая сессия")
+            .icon_name("list-add-symbolic")
+            .css_classes(["suggested-action"])
+            .build();
+        header.pack_start(&new_btn);
+
+        let menu = gio::Menu::new();
+        let import_item = gio::MenuItem::new(Some("Импорт из командной строки"), None);
+        import_item.set_action_and_target_value(Some("app.import"), None);
+        menu.append_item(&import_item);
+        let settings_item = gio::MenuItem::new(Some("Настройки"), None);
+        settings_item.set_action_and_target_value(Some("app.settings"), None);
+        menu.append_item(&settings_item);
+        let about_item = gio::MenuItem::new(Some("О приложении"), None);
+        about_item.set_action_and_target_value(Some("app.about"), None);
+        menu.append_item(&about_item);
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Меню приложения")
+            .menu_model(&menu)
+            .build();
+        header.pack_end(&menu_btn);
+
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Поиск…")
+            .width_request(200)
+            .build();
+        header.pack_end(&search);
+
+        window.set_titlebar(Some(&header));
+
+        // --- Содержимое --------------------------------------------------------
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+
+        // Панель быстрого подключения.
+        let quick = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let qc_host = widgets::entry("Адрес сервера", "");
+        qc_host.set_hexpand(true);
+        qc_host.set_activates_default(true);
+        let qc_user = widgets::entry("Пользователь", "");
+        qc_user.set_width_request(180);
+        let qc_btn = gtk::Button::builder()
+            .label("Подключиться")
+            .icon_name("media-playback-start-symbolic")
+            .css_classes(["suggested-action"])
+            .build();
+        qc_btn.set_receives_default(true);
+        quick.append(&qc_host);
+        quick.append(&qc_user);
+        quick.append(&qc_btn);
+        let qc_hint = gtk::Label::builder()
+            .label("Подключение без сохранения сессии")
+            .css_classes(["dim-label", "caption"])
+            .halign(gtk::Align::Start)
+            .margin_start(12)
+            .margin_bottom(4)
+            .build();
+        content.append(&quick);
+        content.append(&qc_hint);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        // Список сессий.
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.set_css_classes(&["background"]);
+        list.set_placeholder(Some(&empty_placeholder()));
+        let list_sw = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        list_sw.set_child(Some(&list));
+        content.append(&list_sw);
+        window.set_child(Some(&content));
+
+        // --- Данные -------------------------------------------------------------
+        let (sessions, load_error) = match store::load_sessions() {
+            Ok(s) => (s, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let settings = store::load_settings();
+
+        let this = Rc::new(App {
+            window: window.clone(),
+            sessions: RefCell::new(sessions),
+            connections: RefCell::new(Vec::new()),
+            list: list.clone(),
+            row_ids: RefCell::new(Vec::new()),
+            subtitle: subtitle.clone(),
+            filter: RefCell::new(String::new()),
+            settings: RefCell::new(settings),
+            load_error: RefCell::new(load_error),
+        });
+
+        register_actions(&this);
+        register_menu_actions(&this, app);
+
+        // Новая сессия.
+        {
+            let this = this.clone();
+            new_btn.connect_clicked(move |_| this.new_session());
+        }
+
+        // Поиск: пересобираем список по фильтру.
+        {
+            let this = this.clone();
+            search.connect_search_changed(move |e| {
+                *this.filter.borrow_mut() = e.text().to_lowercase();
+                this.refresh();
+            });
+        }
+
+        // Двойной щелчок по строке — подключение.
+        {
+            let this = this.clone();
+            list.connect_row_activated(move |_, row| {
+                let idx = row.index() as usize;
+                if let Some(id) = this.row_ids.borrow().get(idx).cloned() {
+                    this.connect_profile(&id);
+                }
+            });
+        }
+
+        // Быстрое подключение.
+        {
+            let this = this.clone();
+            let host = qc_host.clone();
+            let user = qc_user.clone();
+            let go = move || {
+                let host_text = host.text().trim().to_string();
+                if host_text.is_empty() {
+                    widgets::error_dialog(
+                        Some(&this.window),
+                        "Не указан адрес",
+                        "Введите адрес сервера в поле быстрого подключения.",
+                    );
+                    return;
+                }
+                let mut p = SessionProfile::new(&host_text);
+                p.host = host_text;
+                let user_text = user.text().trim().to_string();
+                if !user_text.is_empty() {
+                    p.username = Some(user_text);
+                }
+                this.launch(p, None, false);
+            };
+            {
+                let go = go.clone();
+                qc_btn.connect_clicked(move |_| go());
+            }
+            {
+                let go = go.clone();
+                qc_host.connect_activate(move |_| go());
+            }
+            {
+                let go = go.clone();
+                qc_user.connect_activate(move |_| go());
+            }
+        }
+
+        // Выход с активными подключениями.
+        {
+            let this = this.clone();
+            window.connect_close_request(move |win| {
+                let running = this
+                    .connections
+                    .borrow()
+                    .iter()
+                    .filter(|c| c.is_running())
+                    .count();
+                if running == 0 || !this.settings.borrow().confirm_quit_active {
+                    return glib::Propagation::Proceed;
+                }
+                let this = this.clone();
+                let win = win.clone();
+                let win_destroy = win.clone();
+                widgets::confirm_dialog(
+                    Some(&win),
+                    "Есть активные подключения",
+                    &format!(
+                        "Активных подключений: {running}. Остановить их перед выходом? \
+                         Сеансы, оставленные в фоне, продолжат работать после закрытия окна."
+                    ),
+                    &["Отмена", "Выйти, не останавливая", "Остановить и выйти"],
+                    0,
+                    move |choice| match choice {
+                        1 => win_destroy.destroy(),
+                        2 => {
+                            for c in this.connections.borrow().iter() {
+                                c.stop();
+                            }
+                            win_destroy.destroy();
+                        }
+                        _ => {}
+                    },
+                );
+                glib::Propagation::Stop
+            });
+        }
+
+        this.refresh();
+        window.present();
+
+        // Ошибку загрузки показываем после отображения окна.
+        if let Some(err) = this.load_error.borrow().clone() {
+            widgets::error_dialog(
+                Some(&this.window),
+                "Не удалось загрузить сохранённые сессии",
+                &format!(
+                    "{err}\n\nПроверьте файл {}.",
+                    store::sessions_path().display()
+                ),
+            );
+        }
+
+        this
+    }
+
+    // -----------------------------------------------------------------------
+    // Список сессий
+    // -----------------------------------------------------------------------
+
+    /// Пересобирает список с учётом поискового фильтра.
+    fn refresh(self: &Rc<Self>) {
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+        let mut row_ids = Vec::new();
+        let filter = self.filter.borrow().clone();
+        {
+            let sessions = self.sessions.borrow();
+            let connections = self.connections.borrow();
+            for profile in sessions.iter() {
+                let hay = format!(
+                    "{} {} {}",
+                    profile.name,
+                    profile.host,
+                    profile.username.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if !filter.is_empty() && !hay.contains(&filter) {
+                    continue;
+                }
+                let active = connections
+                    .iter()
+                    .any(|c| c.profile_id == profile.id && c.is_running());
+                let row = self.build_row(profile, active);
+                self.list.append(&row);
+                row_ids.push(profile.id.clone());
+            }
+        }
+        *self.row_ids.borrow_mut() = row_ids;
+
+        let total = self.sessions.borrow().len();
+        let active = self
+            .connections
+            .borrow()
+            .iter()
+            .filter(|c| c.is_running())
+            .count();
+        let text = if active > 0 {
+            format!("{} · активно: {}", sessions_count(total), active)
+        } else {
+            sessions_count(total)
+        };
+        self.subtitle.set_text(&text);
+    }
+
+    /// Строка списка для одного профиля.
+    fn build_row(self: &Rc<Self>, profile: &SessionProfile, active: bool) -> gtk::ListBoxRow {
+        let icon = gtk::Image::builder()
+            .icon_name("video-display-symbolic")
+            .pixel_size(32)
+            .build();
+
+        let name_label = gtk::Label::builder()
+            .label(if profile.name.is_empty() {
+                "(без названия)"
+            } else {
+                profile.name.as_str()
+            })
+            .halign(gtk::Align::Start)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        let sub_label = gtk::Label::builder()
+            .label(profile.subtitle())
+            .halign(gtk::Align::Start)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        let name_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        name_box.append(&name_label);
+        name_box.append(&sub_label);
+        if active {
+            let badge = gtk::Label::builder()
+                .label("● активное подключение")
+                .halign(gtk::Align::Start)
+                .css_classes(["badge-active", "caption"])
+                .build();
+            name_box.append(&badge);
+        }
+
+        let connect_btn = gtk::Button::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Подключить")
+            .valign(gtk::Align::Center)
+            .build();
+        {
+            let this = self.clone();
+            let id = profile.id.clone();
+            connect_btn.connect_clicked(move |_| this.connect_profile(&id));
+        }
+
+        // Контекстное меню строки.
+        let menu = gio::Menu::new();
+        let add = |label: &str, action: &str, id: &str| {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some(action), Some(&glib::Variant::from(id)));
+            menu.append_item(&item);
+        };
+        add("Подключить", "sess.connect", &profile.id);
+        add("Редактировать", "sess.edit", &profile.id);
+        add("Дублировать", "sess.duplicate", &profile.id);
+        let danger = gio::Menu::new();
+        let del = gio::MenuItem::new(Some("Удалить"), None);
+        del.set_action_and_target_value(
+            Some("sess.delete"),
+            Some(&glib::Variant::from(profile.id.as_str())),
+        );
+        danger.append_item(&del);
+        menu.append_section(None, &danger);
+
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Действия")
+            .valign(gtk::Align::Center)
+            .menu_model(&menu)
+            .build();
+
+        let row_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(10)
+            .margin_bottom(10)
+            .build();
+        row_box.append(&icon);
+        row_box.append(&name_box);
+        row_box.append(&connect_btn);
+        row_box.append(&menu_btn);
+
+        gtk::ListBoxRow::builder().child(&row_box).build()
+    }
+
+    // -----------------------------------------------------------------------
+    // Действия над сессиями
+    // -----------------------------------------------------------------------
+
+    fn find_session(self: &Rc<Self>, id: &str) -> Option<SessionProfile> {
+        self.sessions.borrow().iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Подключается к сессии по идентификатору или адресу (для запуска
+    /// из командной строки: `rustdp --connect <id|host>`).
+    pub fn connect_by_target(self: &Rc<Self>, target: &str) {
+        let found = self
+            .sessions
+            .borrow()
+            .iter()
+            .find(|p| p.id == target || p.host == target)
+            .map(|p| p.id.clone());
+        match found {
+            Some(id) => self.connect_profile(&id),
+            None => widgets::error_dialog(
+                Some(&self.window),
+                "Сессия не найдена",
+                &format!("В сохранённых сессиях нет «{target}»."),
+            ),
+        }
+    }
+
+    fn connect_profile(self: &Rc<Self>, id: &str) {
+        // Если подключение к этой сессии уже активно — поднимаем окно журнала.
+        let existing = self
+            .connections
+            .borrow()
+            .iter()
+            .find(|c| c.profile_id == id && c.is_running())
+            .map(|c| c.window.clone());
+        if let Some(win) = existing {
+            win.present();
+            return;
+        }
+        if let Some(profile) = self.find_session(id) {
+            self.launch(profile, None, true);
+        }
+    }
+
+    /// Открывает редактор новой сессии.
+    pub fn new_session(self: &Rc<Self>) {
+        let profile = SessionProfile::new("");
+        let this = self.clone();
+        Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+    }
+
+    fn edit_session(self: &Rc<Self>, id: &str) {
+        if let Some(profile) = self.find_session(id) {
+            let this = self.clone();
+            Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+        }
+    }
+
+    fn duplicate_session(self: &Rc<Self>, id: &str) {
+        let Some(mut copy) = self.find_session(id) else {
+            return;
+        };
+        copy.id = uuid::Uuid::new_v4().to_string();
+        copy.name = if copy.name.is_empty() {
+            "Копия".into()
+        } else {
+            format!("{} (копия)", copy.name)
+        };
+        // Пароль не копируется: он привязан к идентификатору профиля.
+        copy.password = None;
+        self.sessions.borrow_mut().push(copy);
+        self.persist();
+        self.refresh();
+    }
+
+    fn delete_session(self: &Rc<Self>, id: &str) {
+        let Some(profile) = self.find_session(id) else {
+            return;
+        };
+        let running = self
+            .connections
+            .borrow()
+            .iter()
+            .any(|c| c.profile_id == id && c.is_running());
+        let message =
+            if running {
+                format!(
+                "Удалить сессию «{}»? У неё есть активное подключение — оно продолжит работать.",
+                if profile.name.is_empty() { &profile.host } else { &profile.name }
+            )
+            } else {
+                format!(
+                    "Удалить сессию «{}»? Сохранённый пароль также будет удалён.",
+                    if profile.name.is_empty() {
+                        &profile.host
+                    } else {
+                        &profile.name
+                    }
+                )
+            };
+        let this = self.clone();
+        let id = id.to_string();
+        widgets::confirm_dialog(
+            Some(&self.window),
+            "Удаление сессии",
+            &message,
+            &["Отмена", "Удалить"],
+            0,
+            move |choice| {
+                if choice != 1 {
+                    return;
+                }
+                store::delete_password_from_keyring(&id);
+                this.sessions.borrow_mut().retain(|p| p.id != id);
+                this.persist();
+                this.refresh();
+            },
+        );
+    }
+
+    /// Добавляет или обновляет профиль (после сохранения в редакторе).
+    fn upsert(self: &Rc<Self>, profile: SessionProfile) {
+        {
+            let mut sessions = self.sessions.borrow_mut();
+            match sessions.iter_mut().find(|p| p.id == profile.id) {
+                Some(existing) => *existing = profile,
+                None => sessions.push(profile),
+            }
+        }
+        self.persist();
+        self.refresh();
+    }
+
+    /// Записывает список сессий на диск.
+    fn persist(self: &Rc<Self>) {
+        let result = store::save_sessions(&self.sessions.borrow());
+        if let Err(e) = result {
+            widgets::error_dialog(
+                Some(&self.window),
+                "Не удалось сохранить сессии",
+                &format!("{e}\n\nФайл: {}", store::sessions_path().display()),
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Подключение
+    // -----------------------------------------------------------------------
+
+    /// Запускает подключение: при отсутствии сохранённого пароля —
+    /// спрашивает его (с возможностью запомнить, если сессия сохранена).
+    fn launch(
+        self: &Rc<Self>,
+        profile: SessionProfile,
+        password: Option<String>,
+        rememberable: bool,
+    ) {
+        match password {
+            Some(pw) => self.start(profile, Some(pw)),
+            None => match store::stored_password(&profile) {
+                Some(pw) => self.start(profile, Some(pw)),
+                None => {
+                    let this = self.clone();
+                    let allow_remember = rememberable
+                        && profile.password_storage != PasswordStorage::DoNotSave
+                        && store::keyring_available();
+                    let title = if profile.name.is_empty() {
+                        profile.host.clone()
+                    } else {
+                        profile.name.clone()
+                    };
+                    let username = profile.username.clone();
+                    widgets::password_dialog(
+                        Some(&self.window),
+                        &title,
+                        username.as_deref(),
+                        allow_remember,
+                        move |res| {
+                            let Some((pw, remember)) = res else {
+                                return;
+                            };
+                            if remember {
+                                this.remember_password(&profile, &pw);
+                            }
+                            this.start(profile, Some(pw));
+                        },
+                    );
+                }
+            },
+        }
+    }
+
+    /// Запоминает пароль сессии в системном хранилище ключей.
+    fn remember_password(self: &Rc<Self>, profile: &SessionProfile, password: &str) {
+        if let Err(e) = store::save_password_to_keyring(&profile.id, password) {
+            widgets::error_dialog(
+                Some(&self.window),
+                "Пароль не сохранён",
+                &format!("{e}\n\nПодключение будет выполнено, но пароль придётся вводить снова."),
+            );
+            return;
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        if let Some(existing) = sessions.iter_mut().find(|p| p.id == profile.id) {
+            existing.password_storage = PasswordStorage::SystemKeyring;
+            existing.password = None;
+        }
+        drop(sessions);
+        let _ = store::save_sessions(&self.sessions.borrow());
+        self.refresh();
+    }
+
+    /// Запускает процесс xfreerdp и окно журнала.
+    fn start(self: &Rc<Self>, profile: SessionProfile, password: Option<String>) {
+        let settings = self.settings.borrow().clone();
+        let this = self.clone();
+        let on_closed: Box<dyn Fn(&str)> = Box::new(move |conn_id| {
+            this.connections.borrow_mut().retain(|c| c.id != conn_id);
+            this.refresh();
+        });
+        // Процесс завершился (в т.ч. неудачное подключение) — обновляем
+        // список, чтобы бейдж «активное подключение» погас.
+        let this = self.clone();
+        let on_exited: Box<dyn Fn(&str)> = Box::new(move |_conn_id| this.refresh());
+        let this = self.clone();
+        let on_restarted: Box<dyn Fn(&SessionProfile, Option<String>)> =
+            Box::new(move |p, pw| this.start(p.clone(), pw));
+
+        match connect::start_connection(
+            &self.window,
+            &profile,
+            password,
+            &settings,
+            on_exited,
+            on_closed,
+            on_restarted,
+        ) {
+            Ok(conn) => {
+                self.connections.borrow_mut().push(conn);
+                self.refresh();
+            }
+            Err(e) => widgets::error_dialog(Some(&self.window), "Не удалось подключиться", &e),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Диалоги приложения
+    // -----------------------------------------------------------------------
+
+    fn show_settings(self: &Rc<Self>) {
+        let settings = self.settings.borrow().clone();
+
+        let dialog = widgets::ActionDialog::new(Some(&self.window), "Настройки", "Сохранить", 480);
+
+        let page = widgets::form_page();
+
+        widgets::section(&page, "Клиент FreeRDP");
+        let binary_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let binary_entry = widgets::entry(
+            "Например /usr/bin/xfreerdp3 (пусто — искать в PATH)",
+            &settings.freerdp_binary,
+        );
+        binary_entry.set_hexpand(true);
+        let pick_btn = gtk::Button::builder()
+            .icon_name("folder-open-symbolic")
+            .build();
+        binary_box.append(&binary_entry);
+        binary_box.append(&pick_btn);
+        page.append(&widgets::row(
+            "Исполняемый файл",
+            &binary_box,
+            Some("Путь к xfreerdp. Если не указан, используется xfreerdp3, xfreerdp, sdl-freerdp или wlfreerdp из PATH."),
+        ));
+        let resolved = store::resolve_freerdp(&settings)
+            .map(|p| format!("Найден: {}", p.display()))
+            .unwrap_or_else(|| "Клиент FreeRDP не найден — укажите путь вручную".into());
+        let resolved_label = gtk::Label::builder()
+            .label(&resolved)
+            .css_classes(["dim-label", "caption"])
+            .halign(gtk::Align::Start)
+            .build();
+        page.append(&resolved_label);
+
+        widgets::section(&page, "Безопасность и поведение");
+        let hide_switch = widgets::switch(settings.hide_cmdline);
+        page.append(&widgets::row(
+            "Скрывать командную строку",
+            &hide_switch,
+            Some("Передавать аргументы (включая пароль) через переменную окружения, чтобы их не было видно в списке процессов. Отключайте только для отладки."),
+        ));
+        let confirm_switch = widgets::switch(settings.confirm_quit_active);
+        page.append(&widgets::row(
+            "Подтверждать выход",
+            &confirm_switch,
+            Some("Спрашивать при закрытии окна, если есть активные подключения."),
+        ));
+
+        // Обновление подсказки при изменении пути.
+        {
+            let label = resolved_label.clone();
+            binary_entry.connect_changed(move |e| {
+                let mut s = settings.clone();
+                s.freerdp_binary = e.text().to_string();
+                let text = store::resolve_freerdp(&s)
+                    .map(|p| format!("Найден: {}", p.display()))
+                    .unwrap_or_else(|| "Клиент FreeRDP не найден — укажите путь вручную".into());
+                label.set_text(&text);
+            });
+        }
+        // Выбор файла.
+        {
+            let entry = binary_entry.clone();
+            pick_btn.connect_clicked(move |btn| {
+                let dialog = gtk::FileDialog::new();
+                let entry = entry.clone();
+                dialog.open(
+                    btn.root().and_downcast_ref::<gtk::Window>(),
+                    None::<&gtk::gio::Cancellable>,
+                    move |res| {
+                        if let Ok(file) = res {
+                            if let Some(p) = file.path() {
+                                entry.set_text(p.display().to_string().as_str());
+                            }
+                        }
+                    },
+                );
+            });
+        }
+
+        dialog.set_content(&page);
+
+        {
+            let this = self.clone();
+            let binary_entry = binary_entry.clone();
+            let hide_switch = hide_switch.clone();
+            let confirm_switch = confirm_switch.clone();
+            dialog.on_ok(move || {
+                let mut settings = this.settings.borrow_mut();
+                settings.freerdp_binary = binary_entry.text().trim().to_string();
+                settings.hide_cmdline = hide_switch.is_active();
+                settings.confirm_quit_active = confirm_switch.is_active();
+                let snapshot = settings.clone();
+                drop(settings);
+                if let Err(e) = store::save_settings(&snapshot) {
+                    widgets::error_dialog(Some(&this.window), "Не удалось сохранить настройки", &e);
+                }
+                this.refresh();
+            });
+        }
+        dialog.present();
+    }
+
+    fn show_import(self: &Rc<Self>) {
+        let dialog = widgets::ActionDialog::new(
+            Some(&self.window),
+            "Импорт из командной строки",
+            "Импортировать",
+            560,
+        );
+
+        let page = widgets::form_page();
+
+        let intro = gtk::Label::builder()
+            .label("Вставьте полную команду xfreerdp — из .rdp-скрипта, ярлыка или истории. Все распознанные параметры станут полями сессии, нераспознанные сохранятся в «дополнительных аргументах».")
+            .wrap(true)
+            .halign(gtk::Align::Start)
+            .css_classes(["dim-label"])
+            .build();
+        page.append(&intro);
+
+        let example = gtk::Label::builder()
+            .label("Например:\nxfreerdp3 /v:server.corp.io /u:CONTOSO\\Ivan /drive:docs,/home/ivan/docs /multimon")
+            .css_classes(["dim-label", "monospace"])
+            .halign(gtk::Align::Start)
+            .wrap(true)
+            .selectable(true)
+            .build();
+        page.append(&example);
+
+        let view = widgets::text_view("", true);
+        let sw = gtk::ScrolledWindow::builder().vexpand(true).build();
+        sw.set_child(Some(&view));
+        page.append(&sw);
+        dialog.set_content(&page);
+
+        {
+            let this = self.clone();
+            let view = view.clone();
+            dialog.on_ok(move || {
+                let buf = view.buffer();
+                let text = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                match parse_command(&text) {
+                    Ok(result) => {
+                        let mut profile = result.profile;
+                        if profile.name.is_empty() {
+                            profile.name = profile.host.clone();
+                        }
+                        let unknown: Option<Vec<String>> = if result.unknown.is_empty() {
+                            None
+                        } else {
+                            Some(result.unknown)
+                        };
+                        this.new_session_from_import(profile, unknown);
+                    }
+                    Err(e) => widgets::error_dialog(
+                        Some(&this.window),
+                        "Не удалось разобрать команду",
+                        &e,
+                    ),
+                }
+            });
+        }
+        dialog.present();
+    }
+
+    /// Открывает редактор с импортированным профилем.
+    fn new_session_from_import(
+        self: &Rc<Self>,
+        profile: SessionProfile,
+        unknown: Option<Vec<String>>,
+    ) {
+        if let Some(unknown) = unknown {
+            let n = unknown.len();
+            let unknown = unknown.join(", ");
+            let this = self.clone();
+            widgets::confirm_dialog(
+                Some(&self.window),
+                "Импорт выполнен",
+                &format!(
+                    "Нераспознанных аргументов: {n} — они будут сохранены в дополнительных аргументах сессии:\n{unknown}\n\nОткрыть редактор для проверки параметров?"
+                ),
+                &["Не сохранять", "Открыть редактор"],
+                0,
+                move |choice| {
+                    if choice == 1 {
+                        this.new_session_prefilled(profile.clone());
+                    }
+                },
+            );
+        } else {
+            self.new_session_prefilled(profile);
+        }
+    }
+
+    fn new_session_prefilled(self: &Rc<Self>, profile: SessionProfile) {
+        let this = self.clone();
+        Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+    }
+
+    fn show_about(self: &Rc<Self>) {
+        let about = gtk::AboutDialog::builder()
+            .program_name("RustDP")
+            .version(env!("CARGO_PKG_VERSION"))
+            .transient_for(&self.window)
+            .modal(true)
+            .build();
+        about.set_comments(Some(
+            "Графический клиент для подключений к удалённым рабочим столам через FreeRDP",
+        ));
+        about.set_website(Some("https://github.com/rustdp/rustdp"));
+        about.set_website_label("Страница проекта");
+        about.set_license_type(gtk::License::MitX11);
+        about.set_authors(&["RustDP contributors"]);
+        about.present();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Действия меню строк списка
+// ---------------------------------------------------------------------------
+
+fn register_actions(app: &Rc<App>) {
+    let group = gio::SimpleActionGroup::new();
+
+    let add = |group: &gio::SimpleActionGroup, name: &'static str, app: &Rc<App>| {
+        let this = app.clone();
+        let action = gio::SimpleAction::new(name, Some(&glib::VariantTy::STRING));
+        action.connect_activate(move |_, param| {
+            let Some(id) = param.and_then(|v| v.str()).map(|s| s.to_string()) else {
+                return;
+            };
+            match name {
+                "connect" => this.connect_profile(&id),
+                "edit" => this.edit_session(&id),
+                "duplicate" => this.duplicate_session(&id),
+                "delete" => this.delete_session(&id),
+                _ => {}
+            }
+        });
+        group.add_action(&action);
+    };
+    add(&group, "connect", app);
+    add(&group, "edit", app);
+    add(&group, "duplicate", app);
+    add(&group, "delete", app);
+
+    app.window.insert_action_group("sess", Some(&group));
+}
+
+fn register_menu_actions(app: &Rc<App>, application: &gtk::Application) {
+    let import = gio::SimpleAction::new("import", None);
+    {
+        let this = app.clone();
+        import.connect_activate(move |_, _| this.show_import());
+    }
+    let settings = gio::SimpleAction::new("settings", None);
+    {
+        let this = app.clone();
+        settings.connect_activate(move |_, _| this.show_settings());
+    }
+    let about = gio::SimpleAction::new("about", None);
+    {
+        let this = app.clone();
+        about.connect_activate(move |_, _| this.show_about());
+    }
+    application.add_action(&import);
+    application.add_action(&settings);
+    application.add_action(&about);
+}
+
+fn empty_placeholder() -> gtk::Widget {
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(48)
+        .margin_bottom(48)
+        .build();
+    let icon = gtk::Image::builder()
+        .icon_name("video-display-symbolic")
+        .pixel_size(48)
+        .build();
+    let title = gtk::Label::builder()
+        .label("Пока нет сохранённых сессий")
+        .css_classes(["title-4"])
+        .build();
+    let hint = gtk::Label::builder()
+        .label("Нажмите «Новая сессия», введите адрес в поле быстрого подключения\nили импортируйте готовую команду xfreerdp из меню приложения.")
+        .justify(gtk::Justification::Center)
+        .css_classes(["dim-label"])
+        .build();
+    box_.append(&icon);
+    box_.append(&title);
+    box_.append(&hint);
+    box_.upcast()
+}
+
+/// Русская форма существительного после числительного: «1 сессия», «2 сессии», «5 сессий».
+fn sessions_count(n: usize) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, 11) => "сессий",
+        (1, _) => "сессия",
+        (2..=4, 12..=14) => "сессий",
+        (2..=4, _) => "сессии",
+        _ => "сессий",
+    };
+    format!("{n} {word}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sessions_count;
+
+    #[test]
+    fn plural_forms() {
+        assert_eq!(sessions_count(0), "0 сессий");
+        assert_eq!(sessions_count(1), "1 сессия");
+        assert_eq!(sessions_count(2), "2 сессии");
+        assert_eq!(sessions_count(5), "5 сессий");
+        assert_eq!(sessions_count(11), "11 сессий");
+        assert_eq!(sessions_count(21), "21 сессия");
+        assert_eq!(sessions_count(22), "22 сессии");
+        assert_eq!(sessions_count(25), "25 сессий");
+        assert_eq!(sessions_count(111), "111 сессий");
+    }
+}
