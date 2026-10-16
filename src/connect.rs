@@ -851,7 +851,9 @@ pub fn start_connection(
     {
         let on_closed = on_closed;
         let conn_id = conn_id.clone();
-        window.connect_destroy(move |_| on_closed(&conn_id));
+        // GTK 4 не испускает ::destroy при gtk_window_destroy(), поэтому о
+        // закрытии окна сообщает ::unrealize (окно журнала всегда показывается).
+        window.connect_unrealize(move |_| on_closed(&conn_id));
     }
 
     window.present();

@@ -37,6 +37,8 @@ pub struct Editor {
     preview: gtk::TextView,
     /// Результат проверки значений профиля (ошибки и предупреждения).
     validation: gtk::Label,
+    /// Сильная ссылка на редактор, пока живо окно (см. `hold_alive`).
+    keeper: Rc<RefCell<Option<Rc<Editor>>>>,
     extra_args_view: gtk::TextView,
     drives_box: gtk::ListBox,
     cancel_btn: gtk::Button,
@@ -58,7 +60,32 @@ impl Editor {
 
         let editor = Rc::new(Self::build(parent, profile, binary_name));
         Editor::wire(&editor, on_save);
+        editor.hold_alive();
         editor.window.present();
+    }
+
+    /// Держит редактор живым, пока живо его окно.
+    ///
+    /// Обработчики кнопок держат только слабые ссылки: сильные образовали бы
+    /// цикл «окно → кнопка → редактор → окно», из-за которого ни окно, ни
+    /// виджеты никогда не освобождались бы. Но тогда редактор должен кто-то
+    /// удерживать — иначе он освобождается сразу после открытия и кнопки
+    /// молча перестают работать.
+    ///
+    /// Сильную ссылку кладём в `keeper` и обнуляем её, когда окно закрывается,
+    /// разрывая цикл. Момент закрытия определяем по `::unrealize`: GTK 4
+    /// не испускает `::destroy` при `gtk_window_destroy()`.
+    fn hold_alive(self: &Rc<Self>) {
+        *self.keeper.borrow_mut() = Some(Rc::clone(self));
+        let keeper = self.keeper.clone();
+        self.window.connect_unrealize(move |_| {
+            *keeper.borrow_mut() = None;
+        });
+    }
+
+    /// Отпускает сильную ссылку на редактор (окно закрыто).
+    fn release(&self) {
+        *self.keeper.borrow_mut() = None;
     }
 
     // -----------------------------------------------------------------------
@@ -151,6 +178,7 @@ impl Editor {
             percent_spin,
             preview,
             validation,
+            keeper: Rc::new(RefCell::new(None)),
             extra_args_view,
             drives_box,
             cancel_btn,
@@ -1867,6 +1895,9 @@ impl Editor {
 
         on_save(p);
         self.window.destroy();
+        // Если окно не было показано, ::unrealize не придёт — отпускаем
+        // сильную ссылку явно, чтобы не оставлять цикл.
+        self.release();
     }
 
     // -----------------------------------------------------------------------
@@ -2335,5 +2366,41 @@ mod tests {
         assert_eq!(saved.name, "save");
         assert_eq!(saved.password.as_deref(), Some("secret"));
         assert_eq!(saved.password_storage, PasswordStorage::ConfigFile);
+
+        // 6. Кнопка «Сохранить» и время жизни редактора.
+        //
+        // В Editor::open сильную ссылку на редактор держит окно (keep-alive),
+        // а обработчики кнопок — только слабые. Проверяем именно клик по
+        // кнопке: если владельца нет, редактор освободится и клик будет
+        // молча проигнорирован.
+        let parent = gtk::Window::new();
+        let mut profile = SessionProfile::new("by-button");
+        profile.host = "rdp.example.com".into();
+        let editor = Rc::new(Editor::build(&parent, profile, "xfreerdp3".into()));
+        let saved_by_button: Rc<RefCell<Option<SessionProfile>>> = Rc::new(RefCell::new(None));
+        {
+            let saved = saved_by_button.clone();
+            Editor::wire(&editor, Box::new(move |p| *saved.borrow_mut() = Some(p)));
+        }
+        editor.hold_alive(); // так же, как в Editor::open
+        let save_btn = editor.save_btn.clone();
+        let weak = Rc::downgrade(&editor);
+        // Editor::open сам ссылку не хранит — роняем её, как это делает он.
+        drop(editor);
+        assert!(
+            weak.upgrade().is_some(),
+            "редактор должен жить, пока живо окно"
+        );
+        save_btn.emit_clicked();
+        assert!(
+            saved_by_button.borrow().is_some(),
+            "клик по «Сохранить» должен сохранять профиль"
+        );
+        // Цикл «окно → keep-alive → редактор → окно» разрывается при закрытии:
+        // иначе редактор и всё дерево виджетов оставались бы в памяти.
+        assert!(
+            weak.upgrade().is_none(),
+            "после закрытия окна редактор должен освобождаться"
+        );
     }
 }
