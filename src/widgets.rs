@@ -1,5 +1,6 @@
 //! Переиспользуемые элементы интерфейса: строки форм, диалоги, стили.
 
+use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Align, WrapMode};
 
@@ -27,7 +28,10 @@ pub const APP_CSS: &str = r#"
 
 /// Подключает CSS приложения к экрану по умолчанию.
 pub fn load_css() {
-    let display = gtk::gdk::Display::default().expect("нет доступного дисплея");
+    let Some(display) = gtk::gdk::Display::default() else {
+        eprintln!("rustdp: нет доступного дисплея — стили не загружены");
+        return;
+    };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(APP_CSS);
     gtk::style_context_add_provider_for_display(
@@ -63,14 +67,61 @@ pub fn section(parent: &gtk::Box, title: &str) {
     parent.append(&label);
 }
 
+/// Ширина колонки подписей в форме.
+pub const LABEL_WIDTH: i32 = 190;
+
+/// Отступ содержимого подсекции.
+pub const SUBSECTION_INDENT: i32 = 24;
+
+/// CSS-класс контейнера подсекции. По нему строка понимает, что её подпись
+/// сдвинута, и сужает колонку подписи — иначе элементы управления в
+/// подсекции уехали бы вправо от общей колонки.
+pub const SUBSECTION_CLASS: &str = "form-subsection";
+
 /// Горизонтальная строка формы: подпись слева (фиксированная ширина),
 /// элемент управления справа.
 pub fn row(label: &str, widget: &impl IsA<gtk::Widget>, tooltip: Option<&str>) -> gtk::Widget {
+    build_row(label, widget, tooltip, LABEL_WIDTH)
+}
+
+/// Строка формы внутри `parent` (с учётом отступа подсекции).
+///
+/// Колонка элементов управления общая для всей формы: все поля начинаются
+/// на одной вертикали, включая поля вложенных подсекций.
+pub fn row_for(
+    parent: &gtk::Box,
+    label: &str,
+    widget: &impl IsA<gtk::Widget>,
+    tooltip: Option<&str>,
+) -> gtk::Widget {
+    let indent = if parent.has_css_class(SUBSECTION_CLASS) {
+        SUBSECTION_INDENT
+    } else {
+        0
+    };
+    build_row(label, widget, tooltip, label_width(indent))
+}
+
+/// Ширина колонки подписи при заданном отступе строки.
+///
+/// Инвариант выравнивания: `label_width(indent) + indent` одинаково для всех
+/// строк формы, поэтому элементы управления стоят на одной вертикали
+/// и на верхнем уровне, и внутри подсекций.
+pub fn label_width(indent: i32) -> i32 {
+    (LABEL_WIDTH - indent).max(80)
+}
+
+fn build_row(
+    label: &str,
+    widget: &impl IsA<gtk::Widget>,
+    tooltip: Option<&str>,
+    label_width: i32,
+) -> gtk::Widget {
     let label = gtk::Label::builder()
         .label(label)
         .halign(Align::Start)
         .xalign(0.0)
-        .width_request(190)
+        .width_request(label_width)
         .css_classes(["form-label"])
         .build();
     if let Some(t) = tooltip {
@@ -160,14 +211,17 @@ pub fn text_view(value: &str, monospace: bool) -> gtk::TextView {
 // Диалоги
 // ---------------------------------------------------------------------------
 
+/// Ячейка одноразового обратного вызова диалога.
+type CallbackCell = std::rc::Rc<std::cell::Cell<Option<Box<dyn FnOnce()>>>>;
+
 /// Модальное окно-диалог с кнопками «Отмена»/действие в заголовке.
 ///
 /// Замена устаревшему с GTK 4.10 `gtk::Dialog`; оформляется как обычное
 /// окно приложения (системные декорации).
 pub struct ActionDialog {
     pub window: gtk::Window,
-    on_ok: std::rc::Rc<std::cell::Cell<Option<Box<dyn FnOnce()>>>>,
-    on_cancel: std::rc::Rc<std::cell::Cell<Option<Box<dyn FnOnce()>>>>,
+    on_ok: CallbackCell,
+    on_cancel: CallbackCell,
 }
 
 impl ActionDialog {
@@ -198,8 +252,8 @@ impl ActionDialog {
         window.set_default_widget(Some(&ok_btn));
 
         let ok_click_btn = ok_btn.clone();
-        let ok_cell = std::rc::Rc::new(std::cell::Cell::new(None::<Box<dyn FnOnce()>>));
-        let cancel_cell = std::rc::Rc::new(std::cell::Cell::new(None::<Box<dyn FnOnce()>>));
+        let ok_cell: CallbackCell = std::rc::Rc::new(std::cell::Cell::new(None));
+        let cancel_cell: CallbackCell = std::rc::Rc::new(std::cell::Cell::new(None));
         {
             let ok_cell = ok_cell.clone();
             let win = window.clone();
@@ -218,6 +272,17 @@ impl ActionDialog {
                     f();
                 }
                 win.destroy();
+            });
+        }
+        // Закрытие окна крестиком — тоже отмена: без этого обработчик
+        // «Отмена» не сработал бы и результат диалога потерялся бы.
+        {
+            let cancel_cell = cancel_cell.clone();
+            window.connect_close_request(move |_| {
+                if let Some(f) = cancel_cell.take() {
+                    f();
+                }
+                glib::Propagation::Proceed
             });
         }
 
@@ -346,4 +411,23 @@ pub fn password_dialog(
 
     dlg.present();
     entry.grab_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_column_is_shared() {
+        // Верхний уровень.
+        assert_eq!(label_width(0), LABEL_WIDTH);
+        // Подсекция: подпись сдвинута на SUBSECTION_INDENT, её колонка
+        // сужена на столько же — элементы управления остаются в общей колонке.
+        assert_eq!(
+            label_width(SUBSECTION_INDENT) + SUBSECTION_INDENT,
+            LABEL_WIDTH
+        );
+        // Очень глубокий отступ не должен схлопнуть подпись в ноль.
+        assert!(label_width(10_000) >= 80);
+    }
 }

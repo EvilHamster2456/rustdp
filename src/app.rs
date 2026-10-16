@@ -8,12 +8,21 @@ use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::args::parse_command;
-use crate::connect::{self, SpawnedConnection};
+use crate::args::{Severity, errors, parse_command, validate_profile};
+use crate::connect::{self, ConnectionEvents, SpawnedConnection};
 use crate::editor::Editor;
-use crate::model::{PasswordStorage, SessionProfile};
+use crate::model::{GfxCodec, PasswordStorage, SessionProfile};
 use crate::store;
 use crate::widgets;
+
+/// Запрос из командной строки, применяемый после появления окна.
+#[derive(Debug, Clone, Default)]
+pub struct Startup {
+    /// `--connect <id|host>`.
+    pub target: Option<String>,
+    /// `--new-session`.
+    pub new_session: bool,
+}
 
 /// Состояние приложения: окно, список сессий и активные подключения.
 pub struct App {
@@ -38,7 +47,8 @@ impl App {
             .application(app)
             .default_width(760)
             .default_height(540)
-            .icon_name("preferences-system-network")
+            // Имя совпадает с иконкой из пакета (hicolor/apps/rustdp.png).
+            .icon_name("rustdp")
             .build();
 
         // --- Заголовок -------------------------------------------------------
@@ -186,7 +196,11 @@ impl App {
             let this = this.clone();
             list.connect_row_activated(move |_, row| {
                 let idx = row.index() as usize;
-                if let Some(id) = this.row_ids.borrow().get(idx).cloned() {
+                // Заимствование снимаем до connect_profile: тот может
+                // синхронно вызвать refresh(), который берёт row_ids
+                // изменяемо (иначе — паника RefCell).
+                let id = this.row_ids.borrow().get(idx).cloned();
+                if let Some(id) = id {
                     this.connect_profile(&id);
                 }
             });
@@ -437,6 +451,21 @@ impl App {
         self.sessions.borrow().iter().find(|p| p.id == id).cloned()
     }
 
+    /// Показывает главное окно (например, при повторном запуске приложения).
+    pub fn present(&self) {
+        self.window.present();
+    }
+
+    /// Применяет запрос командной строки к уже открытому окну.
+    pub fn apply_startup(self: &Rc<Self>, startup: &Startup) {
+        if let Some(target) = &startup.target {
+            self.connect_by_target(target);
+        } else if startup.new_session {
+            self.new_session();
+        }
+        self.window.present();
+    }
+
     /// Подключается к сессии по идентификатору или адресу (для запуска
     /// из командной строки: `rustdp --connect <id|host>`).
     pub fn connect_by_target(self: &Rc<Self>, target: &str) {
@@ -513,22 +542,25 @@ impl App {
             .borrow()
             .iter()
             .any(|c| c.profile_id == id && c.is_running());
-        let message =
-            if running {
-                format!(
+        let message = if running {
+            format!(
                 "Удалить сессию «{}»? У неё есть активное подключение — оно продолжит работать.",
-                if profile.name.is_empty() { &profile.host } else { &profile.name }
+                if profile.name.is_empty() {
+                    &profile.host
+                } else {
+                    &profile.name
+                }
             )
-            } else {
-                format!(
-                    "Удалить сессию «{}»? Сохранённый пароль также будет удалён.",
-                    if profile.name.is_empty() {
-                        &profile.host
-                    } else {
-                        &profile.name
-                    }
-                )
-            };
+        } else {
+            format!(
+                "Удалить сессию «{}»? Сохранённый пароль также будет удалён.",
+                if profile.name.is_empty() {
+                    &profile.host
+                } else {
+                    &profile.name
+                }
+            )
+        };
         let this = self.clone();
         let id = id.to_string();
         widgets::confirm_dialog(
@@ -642,8 +674,47 @@ impl App {
     }
 
     /// Запускает процесс xfreerdp и окно журнала.
+    ///
+    /// Единственная точка запуска, поэтому проверка значений профиля
+    /// делается здесь: иначе FreeRDP отверг бы всю командную строку
+    /// (например, `/gfx:AVC444` в сборке без H.264) с невнятной ошибкой.
     fn start(self: &Rc<Self>, profile: SessionProfile, password: Option<String>) {
         let settings = self.settings.borrow().clone();
+
+        let needs_avc_check = profile.performance.gfx
+            && matches!(
+                profile.performance.gfx_codec,
+                Some(GfxCodec::Avc420) | Some(GfxCodec::Avc444)
+            );
+        let gfx_avc = if needs_avc_check {
+            store::resolve_freerdp(&settings)
+                .as_deref()
+                .and_then(store::client_supports_gfx_avc)
+        } else {
+            None
+        };
+
+        let problems = validate_profile(&profile, gfx_avc);
+        let fatal = errors(&problems);
+        if !fatal.is_empty() {
+            let text = fatal
+                .iter()
+                .map(|problem| problem.render())
+                .collect::<Vec<_>>()
+                .join("\n");
+            widgets::error_dialog(
+                Some(&self.window),
+                "Подключение не запущено",
+                &format!("{text}\n\nИсправьте параметры сессии в редакторе."),
+            );
+            return;
+        }
+        let warnings: Vec<String> = problems
+            .iter()
+            .filter(|problem| problem.severity == Severity::Warning)
+            .map(|problem| problem.render())
+            .collect();
+
         let this = self.clone();
         let on_closed: Box<dyn Fn(&str)> = Box::new(move |conn_id| {
             this.connections.borrow_mut().retain(|c| c.id != conn_id);
@@ -654,17 +725,21 @@ impl App {
         let this = self.clone();
         let on_exited: Box<dyn Fn(&str)> = Box::new(move |_conn_id| this.refresh());
         let this = self.clone();
-        let on_restarted: Box<dyn Fn(&SessionProfile, Option<String>)> =
+        let on_restarted: connect::RestartCallback =
             Box::new(move |p, pw| this.start(p.clone(), pw));
 
+        let events = ConnectionEvents {
+            on_exited,
+            on_closed,
+            on_restarted,
+        };
         match connect::start_connection(
             &self.window,
             &profile,
             password,
             &settings,
-            on_exited,
-            on_closed,
-            on_restarted,
+            &warnings,
+            events,
         ) {
             Ok(conn) => {
                 self.connections.borrow_mut().push(conn);
@@ -751,10 +826,10 @@ impl App {
                     btn.root().and_downcast_ref::<gtk::Window>(),
                     None::<&gtk::gio::Cancellable>,
                     move |res| {
-                        if let Ok(file) = res {
-                            if let Some(p) = file.path() {
-                                entry.set_text(p.display().to_string().as_str());
-                            }
+                        if let Ok(file) = res
+                            && let Some(path) = file.path()
+                        {
+                            entry.set_text(path.display().to_string().as_str());
                         }
                     },
                 );
@@ -893,8 +968,6 @@ impl App {
         about.set_comments(Some(
             "Графический клиент для подключений к удалённым рабочим столам через FreeRDP",
         ));
-        about.set_website(Some("https://github.com/rustdp/rustdp"));
-        about.set_website_label("Страница проекта");
         about.set_license_type(gtk::License::MitX11);
         about.set_authors(&["RustDP contributors"]);
         about.present();
@@ -910,7 +983,7 @@ fn register_actions(app: &Rc<App>) {
 
     let add = |group: &gio::SimpleActionGroup, name: &'static str, app: &Rc<App>| {
         let this = app.clone();
-        let action = gio::SimpleAction::new(name, Some(&glib::VariantTy::STRING));
+        let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
         action.connect_activate(move |_, param| {
             let Some(id) = param.and_then(|v| v.str()).map(|s| s.to_string()) else {
                 return;

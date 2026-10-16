@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rustdp.RustDP</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>RustDP</name>
+  <summary>RDP client built on GTK 4 and FreeRDP</summary>
+  <summary xml:lang="ru">RDP-клиент на GTK 4 поверх FreeRDP</summary>
+  <description>
+    <p>
+      RustDP is a graphical client for Remote Desktop Protocol (RDP) sessions.
+      It is a complete GTK 4 front-end for the FreeRDP command line client:
+      session options are edited in a typed form and the client output is shown
+      in a log window.
+    </p>
+    <p xml:lang="ru">
+      RustDP — графический клиент для подключений к удалённым рабочим столам по
+      протоколу RDP. Это полноценный интерфейс GTK 4 поверх командного клиента
+      FreeRDP: параметры сессии редактируются в типизированной форме, а вывод
+      клиента показывается в окне журнала.
+    </p>
+    <ul>
+      <li>About a hundred FreeRDP options on eight tabs</li>
+      <li>Sessions stored in ~/.config/rustdp/sessions.toml</li>
+      <li>Passwords in the system keyring (Secret Service)</li>
+      <li>Import of a ready xfreerdp command line</li>
+      <li>Value checking before saving and connecting</li>
+    </ul>
+    <ul xml:lang="ru">
+      <li>Около сотни опций FreeRDP на восьми вкладках</li>
+      <li>Сессии в ~/.config/rustdp/sessions.toml</li>
+      <li>Пароли в системном хранилище ключей (Secret Service)</li>
+      <li>Импорт готовой командной строки xfreerdp</li>
+      <li>Проверка значений перед сохранением и подключением</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">rustdp.desktop</launchable>
+  <provides>
+    <binary>rustdp</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-10-16"/>
+  </releases>
+</component>

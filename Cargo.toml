@@ -2,6 +2,12 @@
 name = "rustdp"
 version = "0.1.0"
 edition = "2024"
+# Фактический минимум: gtk4 0.11 требует Rust 1.92, keyring 4.1 — 1.88,
+# toml 1.1 — 1.85 (edition 2024 — 1.85).
+rust-version = "1.92"
+description = "Графический клиент удалённых рабочих столов (RDP) на GTK 4 поверх FreeRDP"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 dirs = "6.0.0"
@@ -11,3 +17,7 @@ libc = "0.2.189"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.4"
 uuid = { version = "1.25.0", features = ["v4"] }
+
+[profile.release]
+# Меньше размер бинарника, отладочные символы не нужны для GUI-приложения.
+strip = true

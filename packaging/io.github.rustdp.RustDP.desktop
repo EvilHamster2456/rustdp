@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RustDP
+GenericName=Remote Desktop Client
+GenericName[ru]=Клиент удалённого рабочего стола
+Comment=Connect to remote desktops over RDP (FreeRDP)
+Comment[ru]=Подключение к удалённым рабочим столам по RDP через FreeRDP
+Exec=rustdp
+Icon=rustdp
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=rdp;remote desktop;freerdp;windows;
+Keywords[ru]=rdp;удалённый рабочий стол;freerdp;
+StartupNotify=true
+StartupWMClass=rustdp
+Actions=new-session;
+
+[Desktop Action new-session]
+Name=New session
+Name[ru]=Новая сессия
+Exec=rustdp --new-session

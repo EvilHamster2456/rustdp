@@ -7,7 +7,11 @@
 //!   пользователя, в файле сессий.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +27,27 @@ const KEYRING_SERVICE: &str = "rustdp";
 // ---------------------------------------------------------------------------
 
 /// Каталог конфигурации приложения (создаётся при необходимости).
+///
+/// Права — `0700`: в каталоге может лежать `sessions.toml` с паролем
+/// в открытом виде (режим «файл конфигурации»).
 pub fn config_dir() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let base = dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .unwrap_or_else(|| {
+            eprintln!(
+                "rustdp: не удалось определить каталог конфигурации (нет HOME/XDG_CONFIG_HOME), \
+                 используется текущий каталог"
+            );
+            PathBuf::from(".")
+        });
     let dir = base.join("rustdp");
-    let _ = fs::create_dir_all(&dir);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("rustdp: не удалось создать {}: {e}", dir.display());
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
@@ -50,18 +71,44 @@ struct SessionsFile {
 
 /// Загружает сохранённые сессии.
 ///
-/// При ошибке разбора возвращает её текст, чтобы приложение могло
-/// показать предупреждение (файл не перезаписывается до сохранения).
+/// При ошибке разбора возвращает её текст и **не трогает** исходный файл,
+/// оставляя рядом копию `sessions.toml.bak`, чтобы последующее сохранение
+/// не затерло данные пользователя.
 pub fn load_sessions() -> Result<Vec<SessionProfile>, String> {
-    let path = sessions_path();
-    let text = match fs::read_to_string(&path) {
+    load_sessions_at(&sessions_path())
+}
+
+/// То же для произвольного пути (используется в тестах).
+pub fn load_sessions_at(path: &Path) -> Result<Vec<SessionProfile>, String> {
+    let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("Не удалось прочитать {}: {e}", path.display())),
     };
-    let file: SessionsFile = toml::from_str(&text)
-        .map_err(|e| format!("Ошибка в {}: {e}", path.display()))?;
-    Ok(file.sessions)
+    match toml::from_str::<SessionsFile>(&text) {
+        Ok(file) => Ok(file.sessions),
+        Err(e) => {
+            let backup = backup_path(path);
+            let note = match fs::copy(path, &backup) {
+                Ok(_) => format!(
+                    "Исходный файл сохранён как {} — после исправления его можно вернуть на место.",
+                    backup.display()
+                ),
+                Err(err) => format!(
+                    "Резервную копию {} создать не удалось: {err}",
+                    backup.display()
+                ),
+            };
+            Err(format!("Ошибка в {}: {e}\n\n{note}", path.display()))
+        }
+    }
+}
+
+/// Путь резервной копии: `sessions.toml` → `sessions.toml.bak`.
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
 }
 
 /// Подготавливает сессии к записи: пароли сохраняются только для профилей
@@ -76,17 +123,44 @@ fn sessions_file_for_save(sessions: &[SessionProfile]) -> SessionsFile {
     SessionsFile { sessions: clean }
 }
 
-/// Сохраняет сессии в TOML.
+/// Сохраняет сессии в TOML (атомарно, права `0600`).
 pub fn save_sessions(sessions: &[SessionProfile]) -> Result<(), String> {
+    save_sessions_at(&sessions_path(), sessions)
+}
+
+/// То же для произвольного пути (используется в тестах).
+pub fn save_sessions_at(path: &Path, sessions: &[SessionProfile]) -> Result<(), String> {
     let file = sessions_file_for_save(sessions);
     let text = toml::to_string_pretty(&file)
         .map_err(|e| format!("Не удалось сериализовать сессии: {e}"))?;
 
-    let path = sessions_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
     let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text)
-        .and_then(|_| fs::rename(&tmp, &path))
+    write_private(&tmp, &text)
+        .and_then(|_| fs::rename(&tmp, path))
         .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Записывает файл с правами `0600`: в нём могут быть пароли.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `create(true)` не меняет права уже существующего файла.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -106,7 +180,9 @@ fn keyring_entry(profile_id: &str) -> Result<keyring::Entry, String> {
 
 /// Записывает пароль профиля в системное хранилище ключей.
 pub fn save_password_to_keyring(profile_id: &str, password: &str) -> Result<(), String> {
-    keyring_entry(profile_id)?.set_password(password).map_err(|e| e.to_string())
+    keyring_entry(profile_id)?
+        .set_password(password)
+        .map_err(|e| e.to_string())
 }
 
 /// Читает пароль профиля из хранилища ключей (если сохранён).
@@ -172,7 +248,7 @@ pub fn load_settings() -> Settings {
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
     let text = toml::to_string_pretty(settings)
         .map_err(|e| format!("Не удалось сериализовать настройки: {e}"))?;
-    fs::write(settings_path(), text)
+    write_private(&settings_path(), &text)
         .map_err(|e| format!("Не удалось записать настройки: {e}"))?;
     Ok(())
 }
@@ -181,12 +257,24 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
 // Поиск FreeRDP
 // ---------------------------------------------------------------------------
 
-/// Ищает исполняемый файл в PATH.
+/// Проверяет, что путь — исполняемый файл.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+/// Ищет исполняемый файл в PATH.
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if is_executable(&candidate) {
             return Some(candidate);
         }
     }
@@ -197,7 +285,7 @@ fn which(name: &str) -> Option<PathBuf> {
 pub fn resolve_freerdp(settings: &Settings) -> Option<PathBuf> {
     if !settings.freerdp_binary.trim().is_empty() {
         let p = PathBuf::from(settings.freerdp_binary.trim());
-        if p.is_file() {
+        if is_executable(&p) {
             return Some(p);
         }
         // Возможно, указано просто имя — ищем в PATH.
@@ -209,6 +297,91 @@ pub fn resolve_freerdp(settings: &Settings) -> Option<PathBuf> {
     ["xfreerdp3", "xfreerdp", "sdl-freerdp", "wlfreerdp"]
         .iter()
         .find_map(|name| which(name))
+}
+
+// ---------------------------------------------------------------------------
+// Возможности клиента
+// ---------------------------------------------------------------------------
+
+/// Поддерживает ли клиент кодеки H.264 (`/gfx:AVC420`, `/gfx:AVC444`).
+///
+/// FreeRDP, собранный без H.264, отвергает такое значение вместе со всей
+/// командной строкой, поэтому перед подключением стоит проверить поддержку.
+/// Результат (`None` — проверить не удалось) кэшируется для каждого клиента.
+pub fn client_supports_gfx_avc(binary: &Path) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, Option<bool>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(known) = map.get(binary)
+    {
+        return *known;
+    }
+    let result = probe_gfx_avc(binary);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(binary.to_path_buf(), result);
+    }
+    result
+}
+
+fn read_all<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    })
+}
+
+/// Запускает клиент с `/gfx:AVC444` и смотрит, дошло ли дело до подключения.
+///
+/// Адрес заведомо недоступен (`127.0.0.1:1`) — если разбор опций прошёл,
+/// клиент быстро завершится с ошибкой соединения. `None` — проверить
+/// не удалось (клиент не запустился или не ответил за отведённое время).
+fn probe_gfx_avc(binary: &Path) -> Option<bool> {
+    let mut child = Command::new(binary)
+        .args([
+            "/gfx:AVC444",
+            "/v:127.0.0.1",
+            "/port:1",
+            "/timeout:1",
+            "/cert:ignore",
+            "/log-level:ERROR",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take().map(read_all);
+    let stderr = child.stderr.take().map(read_all);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut output = String::new();
+    if let Some(handle) = stdout {
+        output.push_str(&handle.join().unwrap_or_default());
+    }
+    if let Some(handle) = stderr {
+        output.push_str(&handle.join().unwrap_or_default());
+    }
+    Some(!output.contains("parsing failed"))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,5 +421,106 @@ mod tests {
         assert!(text.contains("cfgpass"));
         let parsed: SessionsFile = toml::from_str(&text).unwrap();
         assert_eq!(parsed.sessions[0].password, Some("cfgpass".into()));
+    }
+    // ---- Проверки прав, резервных копий и поиска клиента -------------------
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustdp-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saved_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("perms");
+        let path = dir.join("sessions.toml");
+        save_sessions_at(&path, &[SessionProfile::new("x")]).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "права {mode:o}");
+
+        // Перезапись уже существующего файла тоже сужает права.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_sessions_at(&path, &[SessionProfile::new("y")]).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "права после перезаписи {mode:o}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_keeps_backup_and_fails() {
+        let dir = tmp_dir("corrupt");
+        let path = dir.join("sessions.toml");
+        fs::write(&path, "это не toml").unwrap();
+
+        let err = load_sessions_at(&path).unwrap_err();
+        assert!(err.contains("bak"), "{err}");
+        assert!(path.exists(), "исходный файл должен остаться на месте");
+        let backup = dir.join("sessions.toml.bak");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "это не toml");
+
+        save_sessions_at(&path, &[SessionProfile::new("ok")]).unwrap();
+        assert_eq!(load_sessions_at(&path).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_options_roundtrip_through_file() {
+        use crate::model::{DriveShare, GfxCodec, RemoteAppOpts};
+
+        let dir = tmp_dir("nested");
+        let path = dir.join("sessions.toml");
+
+        let mut p = SessionProfile::new("nested");
+        p.host = "rdp.example.com".into();
+        p.performance.gfx = true;
+        p.performance.gfx_codec = Some(GfxCodec::Avc444);
+        p.devices.drives = vec![DriveShare {
+            name: "home".into(),
+            path: "/home/user".into(),
+        }];
+        p.remote_app = RemoteAppOpts {
+            enabled: true,
+            program: Some("||notepad".into()),
+            ..Default::default()
+        };
+
+        save_sessions_at(&path, std::slice::from_ref(&p)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // Вложенные таблицы должны быть записаны как [sessions.<имя>],
+        // иначе они молча потеряются при чтении.
+        assert!(text.contains("[sessions.performance]"), "{text}");
+        assert!(text.contains("[sessions.devices]"), "{text}");
+
+        let loaded = load_sessions_at(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].performance.gfx_codec, Some(GfxCodec::Avc444));
+        assert_eq!(loaded[0].devices.drives[0].path, "/home/user");
+        assert_eq!(loaded[0].remote_app.program.as_deref(), Some("||notepad"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_is_empty() {
+        let dir = tmp_dir("missing");
+        assert!(load_sessions_at(&dir.join("nope.toml")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_executable_binary_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("exec");
+        let fake = dir.join("xfreerdp3");
+        fs::write(&fake, b"#!/bin/sh\n").unwrap();
+        let settings = Settings {
+            freerdp_binary: fake.display().to_string(),
+            ..Default::default()
+        };
+        assert!(resolve_freerdp(&settings).is_none(), "не-исполняемый файл");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_freerdp(&settings), Some(fake));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

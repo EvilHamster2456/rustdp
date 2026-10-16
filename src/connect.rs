@@ -11,7 +11,7 @@ use gtk::prelude::*;
 
 use crate::args::{build_args, build_args_masked};
 use crate::model::SessionProfile;
-use crate::store::{resolve_freerdp, Settings};
+use crate::store::{Settings, resolve_freerdp};
 use crate::widgets;
 
 /// Запущенное подключение (процесс + окно журнала).
@@ -29,27 +29,7 @@ impl SpawnedConnection {
 
     /// Мягко останавливает подключение: SIGTERM, при необходимости SIGKILL.
     pub fn stop(&self) {
-        let Some(pid) = self
-            .child
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|c| c.id() as libc::pid_t))
-        else {
-            return;
-        };
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        // Если процесс не завершился за 3 секунды — SIGKILL.
-        let child = self.child.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(3));
-            if let Ok(mut g) = child.lock() {
-                if let Some(c) = g.as_mut() {
-                    let _ = c.kill();
-                }
-            }
-        });
+        request_stop(&self.child);
     }
 }
 
@@ -63,125 +43,208 @@ enum ConnEvent {
     },
 }
 
-/// Текст завершения с ошибкой: код выхода и его расшифровка
-/// (коды разъединения FreeRDP — `ERRINFO_*`).
+/// Текст завершения с ошибкой: код возврата процесса.
+///
+/// Код возврата `xfreerdp` не совпадает с кодом ошибки FreeRDP
+/// (`ERRCONNECT_CONNECT_FAILED` — это `0x00020006`, а процесс при отказе
+/// соединения возвращает, например, `141`), поэтому расшифровку берём из
+/// журнала: см. [`diagnose_log`].
 fn exit_text(code: i32) -> String {
     let hex = format!("0x{code:X}");
-    match disconnect_reason(code) {
-        Some(desc) => format!("Завершено с ошибкой (код {code}, {hex}) — {desc}"),
-        None => format!("Завершено с ошибкой (код {code}, {hex})"),
+    format!("Завершено с ошибкой (код {code}, {hex})")
+}
+
+/// Расшифровка кода ошибки `ERRCONNECT_*`.
+///
+/// Значения FreeRDP 3.x — `0x0002_00NN` (проверено на 3.32.0:
+/// `ERRCONNECT_DNS_NAME_NOT_FOUND` = `0x00020005`,
+/// `ERRCONNECT_CONNECT_FAILED` = `0x00020006`,
+/// `ERRCONNECT_CONNECT_CANCELLED` = `0x0002000B`).
+///
+/// Коды `ERRINFO_*` из Error Info PDU сюда не входят: у них та же
+/// младшая часть, и в общем пространстве значений они бы перекрывались.
+/// Для них используем символические имена из журнала ([`symbol_desc`]).
+fn disconnect_reason(code: i32) -> Option<&'static str> {
+    const BASE: i32 = 0x0002_0000;
+    let map: &[(i32, &str)] = &[
+        (0x01, "сбой до начала подключения"),
+        (0x02, "неопределённая ошибка подключения"),
+        (0x03, "сбой после установления подключения"),
+        (0x04, "ошибка разрешения DNS"),
+        (0x05, "DNS-имя не найдено"),
+        (0x06, "не удалось установить подключение"),
+        (0x07, "ошибка инициализации MCS"),
+        (0x08, "сбой установления TLS-соединения"),
+        (0x09, "ошибка аутентификации (проверьте логин и пароль)"),
+        (0x0A, "недостаточно привилегий"),
+        (0x0B, "подключение отменено"),
+        (0x0C, "сбой согласования безопасности"),
+        (0x0D, "сбой транспортного соединения"),
+        (0x0E, "срок действия пароля истёк"),
+        (0x0F, "срок действия пароля, скорее всего, истёк"),
+        (0x10, "сертификат клиента отозван"),
+        (0x11, "KDC (контроллер домена) недоступен"),
+        (0x12, "учётная запись отключена"),
+        (0x13, "требуется смена пароля"),
+        (0x14, "ошибка входа в систему"),
+        (0x15, "неверный пароль"),
+        (0x16, "в доступе отказано"),
+        (0x17, "ограничение учётной записи"),
+        (0x18, "учётная запись заблокирована"),
+        (0x19, "срок действия учётной записи истёк"),
+        (0x1A, "тип входа не разрешён"),
+        (0x1B, "отсутствуют или не указаны учётные данные"),
+        (0x1C, "таймаут активации"),
+        (0x1D, "цель загружается (ожидается повторная попытка)"),
+        (0x1E, "сервер требует гибридную аутентификацию"),
+    ];
+    map.iter()
+        .find(|(low, _)| BASE | low == code)
+        .map(|(_, desc)| *desc)
+}
+
+/// Разобранная из журнала диагностика ошибки подключения.
+#[derive(Default)]
+struct LogDiagnosis {
+    /// Символическое имя кода (`ERRCONNECT_*` / `ERRINFO_*`).
+    symbol: Option<String>,
+    /// Числовой код FreeRDP из журнала (`0x0002…`).
+    code: Option<String>,
+    /// Расшифровка кода (из символа или из числа) — без повторов.
+    description: Option<String>,
+    /// Причина из строки `failed with error: …`.
+    cause: Option<String>,
+    /// Опция, которую не принял разбор командной строки, и её значение.
+    parse_failure: Option<(String, String)>,
+    /// Клиент не понял саму опцию (`Unexpected keyword`).
+    unknown_option: Option<String>,
+    /// Клиент напечатал подсказку по использованию — командная строка отклонена.
+    usage_banner: bool,
+}
+
+impl LogDiagnosis {
+    /// Текст для пользователя (или `None`, если в журнале ничего не нашли).
+    fn render(&self) -> Option<String> {
+        if let Some((option, value)) = &self.parse_failure {
+            let mut text = format!(
+                "FreeRDP отклонил параметр командной строки: {option} = «{value}» — \
+                 подключение не выполнено, проверьте это значение"
+            );
+            if let Some(cause) = &self.cause {
+                text.push_str(&format!(" ({cause})"));
+            }
+            return Some(text);
+        }
+
+        if let Some(unknown) = &self.unknown_option {
+            return Some(format!(
+                "FreeRDP не принял командную строку: {unknown} — проверьте \
+                 дополнительные аргументы"
+            ));
+        }
+        if self.usage_banner {
+            return Some(
+                "FreeRDP отклонил параметры командной строки — проверьте значения \
+                 опций и дополнительные аргументы"
+                    .to_string(),
+            );
+        }
+
+        let mut text = match (&self.symbol, &self.code) {
+            (Some(symbol), Some(code)) => format!("{symbol} ({code})"),
+            (Some(symbol), None) => symbol.clone(),
+            (None, Some(code)) => code.clone(),
+            (None, None) => String::new(),
+        };
+        if let Some(description) = &self.description {
+            if !text.is_empty() {
+                text.push_str(": ");
+            }
+            text.push_str(description);
+        }
+        if let Some(cause) = &self.cause {
+            if !text.is_empty() {
+                text.push_str("; причина: ");
+            }
+            text.push_str(cause);
+        }
+        (!text.is_empty()).then_some(text)
     }
 }
 
-/// Расшифровка кода ошибки FreeRDP.
-///
-/// На этапе установки соединения `xfreerdp` возвращает код из семейства
-/// `ERRCONNECT_*` (0x01–0x1E); при разрыве установленной сессии —
-/// код разъединения `ERRINFO_*` из Error Info PDU. Малый диапазон трактуем
-/// как ошибку подключения, так как она типична для «неудачной сессии».
-fn disconnect_reason(code: i32) -> Option<&'static str> {
-    use std::collections::HashMap;
-    let map: &[(i32, &str)] = &[
-        // Ошибки подключения (ERRCONNECT_*).
-        (0x0000_0001, "сбой до начала подключения"),
-        (0x0000_0002, "неопределённая ошибка подключения"),
-        (0x0000_0003, "сбой после установления подключения"),
-        (0x0000_0004, "ошибка разрешения DNS"),
-        (0x0000_0005, "DNS-имя не найдено"),
-        (0x0000_0006, "не удалось установить подключение"),
-        (0x0000_0007, "ошибка инициализации MCS"),
-        (0x0000_0008, "сбой установления TLS-соединения"),
-        (
-            0x0000_0009,
-            "ошибка аутентификации (проверьте логин и пароль)",
-        ),
-        (0x0000_000A, "недостаточно привилегий"),
-        (0x0000_000B, "подключение отменено"),
-        (0x0000_000C, "сбой согласования безопасности"),
-        (0x0000_000D, "сбой транспортного соединения"),
-        (0x0000_000E, "срок действия пароля истёк"),
-        (0x0000_000F, "срок действия пароля, скорее всего, истёк"),
-        (0x0000_0010, "сертификат клиента отозван"),
-        (0x0000_0011, "KDC (контроллер домена) недоступен"),
-        (0x0000_0012, "учётная запись отключена"),
-        (0x0000_0013, "требуется смена пароля"),
-        (0x0000_0014, "ошибка входа в систему"),
-        (0x0000_0015, "неверный пароль"),
-        (0x0000_0016, "в доступе отказано"),
-        (0x0000_0017, "ограничение учётной записи"),
-        (0x0000_0018, "учётная запись заблокирована"),
-        (0x0000_0019, "срок действия учётной записи истёк"),
-        (0x0000_001A, "тип входа не разрешён"),
-        (0x0000_001B, "отсутствуют или не указаны учётные данные"),
-        (0x0000_001C, "таймаут активации"),
-        (
-            0x0000_001D,
-            "цель загружается (ожидается повторная попытка)",
-        ),
-        (0x0000_001E, "сервер требует гибридную аутентификацию"),
-        // Коды разъединения (ERRINFO_*, Error Info PDU).
-        (0x0000_0001, "разъединение инициировано сервером (RPC)"),
-        (0x0000_0002, "выход из системы инициирован сервером (RPC)"),
-        (0x0000_0003, "истёк таймаут простоя"),
-        (0x0000_0004, "истёк таймаут входа в систему"),
-        (0x0000_0005, "сессия разорвана из-за другого подключения"),
-        (0x0000_0006, "недостаточно памяти"),
-        (0x0000_0007, "сервер отклонил подключение"),
-        (0x0000_0009, "недостаточно привилегий на сервере"),
-        (0x0000_000A, "требуются повторные учётные данные"),
-        (0x0000_000B, "разъединение инициировано пользователем (RPC)"),
-        (0x0000_000C, "выход из системы по инициативе пользователя"),
-        (0x0000_000F, "драйвер не готов, стек закрыт"),
-        (0x0000_0010, "сбой диспетчера окон рабочего стола (DWM)"),
-        (0x0000_0011, "сбой драйвера, стек закрыт"),
-        (0x0000_0012, "сбой интерфейса драйвера, стек закрыт"),
-        (0x0000_0017, "сбой winlogon на сервере"),
-        (0x0000_0018, "сбой CSRSS на сервере"),
-        // Ошибки лицензирования (ERRINFO_LICENSE_*).
-        (0x0000_0100, "внутренняя ошибка лицензирования"),
-        (0x0000_0101, "лицензионный сервер недоступен"),
-        (0x0000_0102, "нет лицензии"),
-        (0x0000_0103, "некорректное сообщение клиента лицензированию"),
-        (0x0000_0104, "HWID не совпадает с лицензией"),
-        (0x0000_0105, "недействительная лицензия клиента"),
-        (0x0000_0106, "не удалось завершить протокол лицензирования"),
-        (0x0000_0107, "клиент прервал протокол лицензирования"),
-        (0x0000_0108, "неверное шифрование лицензии"),
-        (0x0000_0109, "невозможно обновить лицензию"),
-        (0x0000_010A, "удалённые подключения не разрешены"),
-    ];
-    static MAP: std::sync::OnceLock<HashMap<i32, &'static str>> = std::sync::OnceLock::new();
-    MAP.get_or_init(|| map.iter().copied().collect())
-        .get(&code)
-        .copied()
+/// Ищет в журнале последнюю ошибку FreeRDP: символическое имя, числовой код,
+/// причину и сообщение разбора командной строки.
+fn diagnose_log(buffer: &gtk::TextBuffer) -> LogDiagnosis {
+    diagnose_text(&buffer.text(&buffer.start_iter(), &buffer.end_iter(), false))
 }
 
-/// Ищет в журнале последнюю ошибку FreeRDP: символическое имя
-/// (`ERRCONNECT_*` / `ERRINFO_*`) и причину из строки `failed with error: …`.
-fn extract_log_error(buffer: &gtk::TextBuffer) -> Option<String> {
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-    let mut symbol: Option<String> = None;
-    let mut cause: Option<String> = None;
+/// Разбор текста журнала (отделено от `TextBuffer` для тестов).
+fn diagnose_text(text: &str) -> LogDiagnosis {
+    let mut out = LogDiagnosis::default();
+
     for line in text.lines() {
-        if let Some(i) = line.to_lowercase().find("failed with error:") {
+        let lower = line.to_lowercase();
+        if lower.contains("unexpected keyword") {
+            let position = line
+                .split_once(" at index ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("");
+            out.unknown_option = Some(if position.is_empty() {
+                "неизвестная опция".to_string()
+            } else {
+                format!("неизвестная опция (позиция {position})")
+            });
+        }
+        if lower.contains("to show full command line help") {
+            out.usage_banner = true;
+        }
+        if let Some(i) = lower.find("command line parsing failed") {
+            out.usage_banner = true;
+            let tail = line[i + "command line parsing failed".len()..].trim();
+            out.parse_failure = Some(parse_failure_details(tail));
+        }
+        if let Some(i) = lower.find("failed with error:") {
             let rest = &line[i + "failed with error:".len()..];
+            // Отбрасываем числовой код в конце строки: `… failed [111]`.
             let rest = rest.split(" [").next().unwrap_or(rest).trim();
             if !rest.is_empty() {
-                cause = Some(rest.to_string());
+                out.cause = Some(rest.to_string());
             }
         }
         for tok in line.split_whitespace() {
             if tok.starts_with("ERRCONNECT_") || tok.starts_with("ERRINFO_") {
-                symbol = Some(tok.to_string());
+                out.symbol = Some(tok.to_string());
+                if let Some(desc) = symbol_desc(tok) {
+                    out.description = Some(desc.to_string());
+                }
+            }
+            // Числовой код FreeRDP: `ERRCONNECT_CONNECT_FAILED [0x00020006]`.
+            if let Some(hex) = tok.strip_prefix("[0x").and_then(|t| t.strip_suffix(']'))
+                && let Ok(code) = i32::from_str_radix(hex, 16)
+                && let Some(desc) = disconnect_reason(code)
+            {
+                out.code = Some(format!("0x{code:08X}"));
+                out.description.get_or_insert_with(|| desc.to_string());
             }
         }
     }
-    let desc = symbol.as_deref().and_then(symbol_desc);
-    match (desc, cause) {
-        (Some(d), Some(c)) => Some(format!("{d}; {c}")),
-        (Some(d), None) => Some(d.to_string()),
-        (None, Some(c)) => Some(c),
-        (None, None) => None,
+    out
+}
+
+/// Разбирает хвост сообщения парсера: `at 'kbd' value 'layout:us' [-1002]`.
+fn parse_failure_details(tail: &str) -> (String, String) {
+    let option = tail
+        .split_once("at '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(name, _)| name.to_string());
+    let value = tail
+        .split_once("value '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(value, _)| value.to_string());
+    match (option, value) {
+        (Some(option), Some(value)) => (format!("/{option}"), value),
+        (Some(option), None) => (format!("/{option}"), String::new()),
+        _ => ("(неизвестная опция)".to_string(), tail.to_string()),
     }
 }
 
@@ -374,19 +437,82 @@ fn symbol_desc(name: &str) -> Option<&'static str> {
         .copied()
 }
 
+/// Сколько строк журнала держим в буфере: `TextView` не ограничивает
+/// размер сам, а при `/log-level:TRACE` журнал растёт неограниченно.
+const LOG_MAX_LINES: i32 = 4000;
+
+/// Добавляет строку в журнал и подрезает слишком длинный буфер.
+fn append_log(buffer: &gtk::TextBuffer, line: &str, tag: Option<&gtk::TextTag>) {
+    let mut iter = buffer.end_iter();
+    let text = format!("{line}\n");
+    match tag {
+        Some(tag) => buffer.insert_with_tags(&mut iter, &text, &[tag]),
+        None => buffer.insert(&mut iter, &text),
+    }
+    let excess = buffer.line_count() - LOG_MAX_LINES;
+    if excess > 0 {
+        let mut start = buffer.start_iter();
+        let mut end = buffer.start_iter();
+        if end.forward_lines(excess) {
+            buffer.delete(&mut start, &mut end);
+        }
+    }
+}
+
+/// Мягкая остановка процесса: SIGTERM, через 3 секунды — SIGKILL.
+fn request_stop(child: &Arc<Mutex<Option<Child>>>) {
+    let pid = child
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|c| c.id() as libc::pid_t));
+    let Some(pid) = pid else {
+        return;
+    };
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let child = child.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        if let Ok(mut guard) = child.lock()
+            && let Some(c) = guard.as_mut()
+        {
+            let _ = c.kill();
+        }
+    });
+}
+
+/// Обратный вызов кнопки «Перезапустить»: профиль и пароль.
+pub type RestartCallback = Box<dyn Fn(&SessionProfile, Option<String>) + 'static>;
+
+/// Обратные вызовы окна подключения.
+pub struct ConnectionEvents {
+    /// Процесс завершился (аргумент — идентификатор подключения).
+    pub on_exited: Box<dyn Fn(&str) + 'static>,
+    /// Окно журнала закрыто.
+    pub on_closed: Box<dyn Fn(&str) + 'static>,
+    /// Нажата кнопка «Перезапустить».
+    pub on_restarted: RestartCallback,
+}
+
 /// Запускает подключение и открывает окно журнала.
 ///
 /// Окно журнала уведомляет приложение о закрытии через `on_closed(id)`.
 /// Кнопка «Перезапустить» вызывает `on_restarted` с профилем и паролем.
+/// `warnings` — предупреждения проверки профиля: показываются в шапке журнала.
 pub fn start_connection(
     parent: &impl IsA<gtk::Window>,
     profile: &SessionProfile,
     password: Option<String>,
     settings: &Settings,
-    on_exited: Box<dyn Fn(&str) + 'static>,
-    on_closed: Box<dyn Fn(&str) + 'static>,
-    on_restarted: Box<dyn Fn(&SessionProfile, Option<String>) + 'static>,
+    warnings: &[String],
+    events: ConnectionEvents,
 ) -> Result<SpawnedConnection, String> {
+    let ConnectionEvents {
+        on_exited,
+        on_closed,
+        on_restarted,
+    } = events;
     let binary = resolve_freerdp(settings)
         .ok_or_else(|| "Не найден клиент FreeRDP. Укажите путь к нему в настройках.".to_string())?;
 
@@ -394,6 +520,15 @@ pub fn start_connection(
     // Скрытый режим: аргументы передаются через переменную окружения,
     // чтобы командная строка (в том числе пароль) не была видна в /proc.
     let can_hide = settings.hide_cmdline && args.iter().all(|a| !a.contains('\n'));
+
+    let mut all_warnings: Vec<String> = warnings.to_vec();
+    if settings.hide_cmdline && !can_hide {
+        all_warnings.push(
+            "аргументы переданы в командной строке процесса: пароль может быть виден \
+             в списке процессов (в дополнительных аргументах есть перевод строки)"
+                .to_string(),
+        );
+    }
 
     let mut cmd = Command::new(&binary);
     if can_hide {
@@ -500,6 +635,14 @@ pub fn start_connection(
         intro.push_str(&preview_args.join(" "));
         intro.push_str(")\n");
     }
+    if !all_warnings.is_empty() {
+        intro.push('\n');
+        for warning in &all_warnings {
+            intro.push_str("! ");
+            intro.push_str(warning);
+            intro.push('\n');
+        }
+    }
     intro.push('\n');
     buffer.insert(&mut buffer.iter_at_offset(0), &intro);
 
@@ -543,31 +686,38 @@ pub fn start_connection(
     {
         let tx = tx.clone();
         let child = child.clone();
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(120));
-            let mut guard = match child.lock() {
-                Ok(g) => g,
-                Err(_) => break,
-            };
-            match guard.as_mut() {
-                None => break,
-                Some(c) => match c.try_wait() {
-                    Ok(Some(status)) => {
-                        *guard = None;
-                        drop(guard);
-                        use std::os::unix::process::ExitStatusExt;
-                        let _ = tx.send(ConnEvent::Exited {
-                            code: status.code(),
-                            signal: status.signal(),
-                        });
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        *guard = None;
-                        break;
-                    }
-                },
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(120));
+                let mut guard = match child.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                match guard.as_mut() {
+                    None => break,
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            *guard = None;
+                            drop(guard);
+                            use std::os::unix::process::ExitStatusExt;
+                            let _ = tx.send(ConnEvent::Exited {
+                                code: status.code(),
+                                signal: status.signal(),
+                            });
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            *guard = None;
+                            drop(guard);
+                            let _ = tx.send(ConnEvent::Exited {
+                                code: None,
+                                signal: None,
+                            });
+                            break;
+                        }
+                    },
+                }
             }
         });
     }
@@ -581,44 +731,31 @@ pub fn start_connection(
         let restart_btn = restart_btn.clone();
         let on_exited = on_exited;
         let conn_id = conn_id.clone();
-        let mut saw_exit = false;
         glib::timeout_add_local(Duration::from_millis(120), move || {
             loop {
                 let ev = rx.borrow_mut().try_recv();
                 match ev {
                     Ok(event) => {
-                        let mut iter = buffer.end_iter();
                         match event {
                             ConnEvent::Out(line) => {
-                                let is_conn = line.to_lowercase().contains("connected to");
-                                if is_conn {
+                                if line.to_lowercase().contains("connected to") {
                                     status_label.set_text("Подключено");
-                                    buffer.insert_with_tags(
-                                        &mut iter,
-                                        &format!("{line}\n"),
-                                        &[&ok_tag],
-                                    );
+                                    append_log(&buffer, &line, Some(&ok_tag));
                                 } else {
-                                    buffer.insert(&mut iter, &format!("{line}\n"));
+                                    append_log(&buffer, &line, None);
                                 }
                             }
                             ConnEvent::Err(line) => {
-                                buffer.insert_with_tags(
-                                    &mut iter,
-                                    &format!("{line}\n"),
-                                    &[&err_tag],
-                                );
+                                append_log(&buffer, &line, Some(&err_tag));
                             }
                             ConnEvent::Exited { code, signal } => {
-                                saw_exit = true;
                                 let text = match (code, signal) {
                                     (Some(0), _) => "Сеанс завершён (код 0)".to_string(),
                                     (Some(c), _) => {
-                                        // Код выхода процесса не всегда совпадает с кодом
-                                        // FreeRDP (он печатается в журнале), поэтому дополняем
-                                        // расшифровкой из последних строк лога.
+                                        // Код возврата процесса не совпадает с кодом
+                                        // ошибки FreeRDP, поэтому расшифровку берём из журнала.
                                         let mut t = exit_text(c);
-                                        if let Some(detail) = extract_log_error(&buffer) {
+                                        if let Some(detail) = diagnose_log(&buffer).render() {
                                             t.push_str(" — ");
                                             t.push_str(&detail);
                                         }
@@ -630,11 +767,7 @@ pub fn start_connection(
                                     (None, Some(s)) => format!("Завершено по сигналу {s}"),
                                     (None, None) => "Завершено".to_string(),
                                 };
-                                buffer.insert_with_tags(
-                                    &mut iter,
-                                    &format!("\n== {text} ==\n"),
-                                    &[&ok_tag],
-                                );
+                                append_log(&buffer, &format!("\n== {text} =="), Some(&ok_tag));
                                 status_label.set_text(&text);
                                 stop_btn.set_visible(false);
                                 restart_btn.set_visible(true);
@@ -645,12 +778,10 @@ pub fn start_connection(
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        if saw_exit {
-                            // Процесс завершён и все записи прочитаны —
-                            // источник таймера больше не нужен.
-                            return glib::ControlFlow::Break;
-                        }
-                        break;
+                        // Все потоки чтения и слежения завершились: очередь
+                        // пуста, события больше не придут — источник таймера
+                        // больше не нужен.
+                        return glib::ControlFlow::Break;
                     }
                 }
             }
@@ -671,32 +802,18 @@ pub fn start_connection(
     }
     {
         let child = child.clone();
-        stop_btn.connect_clicked(move |_| {
-            if let Ok(guard) = child.lock() {
-                if let Some(c) = guard.as_ref() {
-                    unsafe {
-                        libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
-                    }
-                }
-            }
-            // Страховка: SIGKILL через 3 секунды.
-            let child = child.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(3));
-                if let Ok(mut g) = child.lock() {
-                    if let Some(c) = g.as_mut() {
-                        let _ = c.kill();
-                    }
-                }
-            });
-        });
+        stop_btn.connect_clicked(move |_| request_stop(&child));
     }
     {
         let profile = profile.clone();
         let password = password.clone();
-        let window = window.clone();
+        // Слабая ссылка: замыкание живёт на кнопке внутри самого окна,
+        // сильная ссылка не дала бы освободить окно после закрытия.
+        let window_weak = window.downgrade();
         restart_btn.connect_clicked(move |_| {
-            window.destroy();
+            if let Some(window) = window_weak.upgrade() {
+                window.destroy();
+            }
             on_restarted(&profile, password.clone());
         });
     }
@@ -721,11 +838,7 @@ pub fn start_connection(
                 0,
                 move |choice| match choice {
                     2 => {
-                        if let Ok(mut g) = child.lock() {
-                            if let Some(c) = g.as_mut() {
-                                let _ = c.kill();
-                            }
-                        }
+                        request_stop(&child);
                         win_destroy.destroy();
                     }
                     1 => win_destroy.destroy(),
@@ -748,4 +861,90 @@ pub fn start_connection(
         child,
         window,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnoses_connect_failure() {
+        let text = "[ERROR][com.freerdp.core] - [get_next_addrinfo]: ERRCONNECT_CONNECT_FAILED [0x00020006]\n\
+                    [ERROR][com.freerdp.core] - [freerdp_tcp_connect_timeout]: connect to localhost:1 \
+                    failed with error: В соединении отказано [111]";
+        let rendered = diagnose_text(text).render().unwrap();
+        assert_eq!(
+            rendered,
+            "ERRCONNECT_CONNECT_FAILED (0x00020006): не удалось установить подключение; \
+             причина: В соединении отказано"
+        );
+    }
+
+    #[test]
+    fn diagnoses_command_line_failure() {
+        let text = "[ERROR][com.freerdp.client.common.cmdline] - [parse_command_line]: \
+                    Command line parsing failed at 'gfx' value 'AVC444' [-1000]";
+        let rendered = diagnose_text(text).render().unwrap();
+        assert!(rendered.contains("отклонил параметр"), "{rendered}");
+        assert!(rendered.contains("/gfx"), "{rendered}");
+        assert!(rendered.contains("AVC444"), "{rendered}");
+    }
+
+    #[test]
+    fn diagnoses_unknown_option() {
+        let text = "[ERROR][com.winpr.commandline] - [CommandLineParseArgumentsA]: Failed at index 1 \
+                    [<censored>]: Unexpected keyword\n\n\
+                    xfreerdp3 - A Free Remote Desktop Protocol Implementation\n\
+                    To show full command line help type";
+        let rendered = diagnose_text(text).render().unwrap();
+        assert!(
+            rendered.contains("неизвестная опция (позиция 1)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("дополнительные аргументы"), "{rendered}");
+    }
+
+    #[test]
+    fn diagnoses_usage_banner_without_details() {
+        let text = "xfreerdp3 - A Free Remote Desktop Protocol Implementation\n\
+                    To show full command line help type\nxfreerdp3 /?";
+        let rendered = diagnose_text(text).render().unwrap();
+        assert!(
+            rendered.contains("отклонил параметры командной строки"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn diagnoses_dns_failure_without_cause() {
+        let text = "[ERROR][com.freerdp.core] - ERRCONNECT_DNS_NAME_NOT_FOUND [0x00020005]";
+        let rendered = diagnose_text(text).render().unwrap();
+        assert!(rendered.contains("DNS-имя не найдено"), "{rendered}");
+        assert!(rendered.contains("0x00020005"), "{rendered}");
+    }
+
+    #[test]
+    fn no_diagnosis_for_plain_output() {
+        assert!(diagnose_text("").render().is_none());
+        assert!(
+            diagnose_text("Подключение установлено\n")
+                .render()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unknown_error_code_is_not_invented() {
+        // Код возврата процесса (141) не является кодом FreeRDP: описания быть не должно.
+        assert!(disconnect_reason(141).is_none());
+        assert_eq!(
+            disconnect_reason(0x0002_0006),
+            Some("не удалось установить подключение")
+        );
+        assert_eq!(
+            disconnect_reason(0x0000_0006),
+            None,
+            "ERRINFO-коды не перекрывают ERRCONNECT"
+        );
+    }
 }

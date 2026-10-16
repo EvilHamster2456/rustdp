@@ -13,11 +13,7 @@ pub fn build_args(p: &SessionProfile, password: Option<&str>) -> Vec<String> {
 }
 
 /// То же, но с маскированием паролей (для предпросмотра).
-pub fn build_args_masked(
-    p: &SessionProfile,
-    password: Option<&str>,
-    mask: bool,
-) -> Vec<String> {
+pub fn build_args_masked(p: &SessionProfile, password: Option<&str>, mask: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let pw = |s: &str| -> String {
         if mask {
@@ -39,29 +35,29 @@ pub fn build_args_masked(
     }
 
     // --- Шлюз и прокси ------------------------------------------------------
-    if let Some(gw) = &p.network.gateway {
-        if !gw.host.is_empty() {
-            let mut parts = vec![format!("g:{}", gw.host)];
-            if let Some(port) = gw.port {
-                parts[0].push_str(&format!(":{port}"));
-            }
-            if let Some(u) = nonempty(&gw.username) {
-                parts.push(format!("u:{}", u));
-            }
-            if let Some(d) = nonempty(&gw.domain) {
-                parts.push(format!("d:{}", d));
-            }
-            if let Some(gpw) = nonempty(&gw.password) {
-                parts.push(format!("p:{}", pw(&gpw)));
-            }
-            if let Some(m) = nonempty(&gw.usage_method) {
-                parts.push(format!("usage-method:{}", m));
-            }
-            if let Some(t) = nonempty(&gw.gw_type) {
-                parts.push(format!("type:{}", t));
-            }
-            a.push(format!("/gateway:{}", parts.join(",")));
+    if let Some(gw) = &p.network.gateway
+        && !gw.host.is_empty()
+    {
+        let mut parts = vec![format!("g:{}", gw.host)];
+        if let Some(port) = gw.port {
+            parts[0].push_str(&format!(":{port}"));
         }
+        if let Some(u) = nonempty(&gw.username) {
+            parts.push(format!("u:{}", u));
+        }
+        if let Some(d) = nonempty(&gw.domain) {
+            parts.push(format!("d:{}", d));
+        }
+        if let Some(gpw) = nonempty(&gw.password) {
+            parts.push(format!("p:{}", pw(&gpw)));
+        }
+        if let Some(m) = nonempty(&gw.usage_method) {
+            parts.push(format!("usage-method:{}", m));
+        }
+        if let Some(t) = nonempty(&gw.gw_type) {
+            parts.push(format!("type:{}", t));
+        }
+        a.push(format!("/gateway:{}", parts.join(",")));
     }
     if let Some(proxy) = nonempty(&p.network.proxy) {
         a.push(format!("/proxy:{}", proxy));
@@ -72,9 +68,10 @@ pub fn build_args_masked(
     if d.fullscreen {
         a.push("+f".into());
     }
-    match tri(d.decorations) {
+    match d.decorations {
+        Some(true) => a.push("+decorations".into()),
         Some(false) => a.push("-decorations".into()),
-        _ => {}
+        None => {}
     }
     if let Some(t) = nonempty(&d.title) {
         a.push(format!("/t:{}", t));
@@ -126,16 +123,23 @@ pub fn build_args_masked(
         a.push(format!("/scale:{}", s));
     }
     if let Some(gdi) = d.gdi {
-        a.push(format!("/gdi:{}", match gdi {
-            GdiMode::Sw => "sw",
-            GdiMode::Hw => "hw",
-        }));
+        a.push(format!(
+            "/gdi:{}",
+            match gdi {
+                GdiMode::Sw => "sw",
+                GdiMode::Hw => "hw",
+            }
+        ));
     }
-    if tri(d.grab_keyboard) == Some(false) {
-        a.push("-grab-keyboard".into());
+    match d.grab_keyboard {
+        Some(true) => a.push("+grab-keyboard".into()),
+        Some(false) => a.push("-grab-keyboard".into()),
+        None => {}
     }
-    if tri(d.toggle_fullscreen) == Some(false) {
-        a.push("-toggle-fullscreen".into());
+    match d.toggle_fullscreen {
+        Some(true) => a.push("+toggle-fullscreen".into()),
+        Some(false) => a.push("-toggle-fullscreen".into()),
+        None => {}
     }
     if let Some(pos) = nonempty(&d.window_position) {
         a.push(format!("/window-position:{}", pos));
@@ -211,8 +215,10 @@ pub fn build_args_masked(
     if pf.relax_order_checks {
         a.push("+relax-order-checks".into());
     }
-    if tri(pf.suppress_output) == Some(false) {
-        a.push("-suppress-output".into());
+    match pf.suppress_output {
+        Some(true) => a.push("+suppress-output".into()),
+        Some(false) => a.push("-suppress-output".into()),
+        None => {}
     }
 
     // --- Ввод и локаль ------------------------------------------------------
@@ -249,8 +255,10 @@ pub fn build_args_masked(
     if !mouse.is_empty() {
         a.push(format!("/mouse:{}", mouse.join(",")));
     }
-    if tri(inp.mouse_motion) == Some(false) {
-        a.push("-mouse-motion".into());
+    match inp.mouse_motion {
+        Some(true) => a.push("+mouse-motion".into()),
+        Some(false) => a.push("-mouse-motion".into()),
+        None => {}
     }
     if inp.multitouch {
         a.push("+multitouch".into());
@@ -261,10 +269,10 @@ pub fn build_args_masked(
     if inp.unmap_buttons {
         a.push("+unmap-buttons".into());
     }
-    if let Some(secs) = inp.prevent_session_lock {
-        if secs > 0 {
-            a.push(format!("/prevent-session-lock:{}", secs));
-        }
+    if let Some(secs) = inp.prevent_session_lock
+        && secs > 0
+    {
+        a.push(format!("/prevent-session-lock:{}", secs));
     }
     if let Some(tz) = nonempty(&inp.timezone) {
         a.push(format!("/timezone:{}", tz));
@@ -272,24 +280,32 @@ pub fn build_args_masked(
 
     // --- Устройства и перенаправление ----------------------------------------
     let dv = &p.devices;
-    if tri(dv.clipboard) == Some(false) {
-        a.push("-clipboard".into());
-    } else if dv.clipboard_direction.is_some() || dv.clipboard_files.is_some() {
-        let mut parts = Vec::new();
-        if let Some(dir) = dv.clipboard_direction {
-            parts.push(format!("direction-to:{}", direction_str(dir)));
+    let mut clipboard_parts = Vec::new();
+    if let Some(dir) = dv.clipboard_direction {
+        clipboard_parts.push(format!("direction-to:{}", direction_str(dir)));
+    }
+    if let Some(dir) = dv.clipboard_files {
+        clipboard_parts.push(format!("files-to:{}", direction_str(dir)));
+    }
+    match dv.clipboard {
+        // Направление само по себе включает буфер обмена, поэтому при нём
+        // отдельный флаг не нужен.
+        Some(false) => a.push("-clipboard".into()),
+        _ if !clipboard_parts.is_empty() => {
+            a.push(format!("/clipboard:{}", clipboard_parts.join(",")));
         }
-        if let Some(dir) = dv.clipboard_files {
-            parts.push(format!("files-to:{}", direction_str(dir)));
-        }
-        a.push(format!("/clipboard:{}", parts.join(",")));
+        Some(true) => a.push("+clipboard".into()),
+        None => {}
     }
     if let Some(mode) = dv.audio_mode {
-        a.push(format!("/audio-mode:{}", match mode {
-            AudioMode::None => "none",
-            AudioMode::Redirect => "redirect",
-            AudioMode::Server => "server",
-        }));
+        a.push(format!(
+            "/audio-mode:{}",
+            match mode {
+                AudioMode::None => "none",
+                AudioMode::Redirect => "redirect",
+                AudioMode::Server => "server",
+            }
+        ));
     }
     if dv.sound {
         let mut parts = Vec::new();
@@ -397,10 +413,14 @@ pub fn build_args_masked(
             parts.push("dbg".into());
         }
         if let Some(ids) = nonempty(&usb.ids) {
-            parts.push(format!("id:{}", ids));
+            for id in ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(format!("id:{id}"));
+            }
         }
         if let Some(addrs) = nonempty(&usb.addrs) {
-            parts.push(format!("addr:{}", addrs));
+            for addr in addrs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(format!("addr:{addr}"));
+            }
         }
         if usb.auto_redirect {
             parts.push("auto".into());
@@ -415,17 +435,20 @@ pub fn build_args_masked(
 
     // --- Сеть и безопасность --------------------------------------------------
     let n = &p.network;
-    if let Some(sec) = n.security_protocol {
-        if sec != SecurityProtocol::Negotiate {
-            a.push(format!("/sec:{}", match sec {
+    if let Some(sec) = n.security_protocol
+        && sec != SecurityProtocol::Negotiate
+    {
+        a.push(format!(
+            "/sec:{}",
+            match sec {
                 SecurityProtocol::Negotiate => "negotiate",
                 SecurityProtocol::Rdp => "rdp",
                 SecurityProtocol::Tls => "tls",
                 SecurityProtocol::Nla => "nla",
                 SecurityProtocol::Ext => "ext",
                 SecurityProtocol::Aad => "aad",
-            }));
-        }
+            }
+        ));
     }
     let mut cert = Vec::new();
     match n.cert_policy {
@@ -449,13 +472,16 @@ pub fn build_args_masked(
         a.push(format!("/tls:seclevel:{}", l));
     }
     if let Some(e) = n.tls_enforce {
-        a.push(format!("/tls:enforce:{}", match e {
-            TlsEnforce::Ssl3 => "ssl3",
-            TlsEnforce::V1_0 => "1.0",
-            TlsEnforce::V1_1 => "1.1",
-            TlsEnforce::V1_2 => "1.2",
-            TlsEnforce::V1_3 => "1.3",
-        }));
+        a.push(format!(
+            "/tls:enforce:{}",
+            match e {
+                TlsEnforce::Ssl3 => "ssl3",
+                TlsEnforce::V1_0 => "1.0",
+                TlsEnforce::V1_1 => "1.1",
+                TlsEnforce::V1_2 => "1.2",
+                TlsEnforce::V1_3 => "1.3",
+            }
+        ));
     }
     if let Some(t) = n.timeout {
         a.push(format!("/timeout:{}", t));
@@ -614,23 +640,17 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
         return Err("Командная строка пуста".into());
     }
 
-    // Убираем имя бинарника, если оно указано.
+    // Убираем имя бинарника, если оно указано (в том числе с полным путём:
+    // `/usr/bin/xfreerdp3`, `./xfreerdp3`, `sdl-freerdp`).
     let first = tokens[0].clone();
-    let is_binary = first.contains("freerdp")
-        && !first.starts_with('/')
-        && !first.starts_with('-')
-        && !first.starts_with('+');
-    if is_binary {
+    if is_binary_token(&first) {
         tokens.remove(0);
     }
 
     let mut p = SessionProfile::default();
-    p.display.size_mode = SizeMode::Default;
-    p.network.cert_policy = CertPolicy::Default;
     let mut unknown: Vec<String> = Vec::new();
 
-    let mut t = tokens.into_iter().peekable();
-    while let Some(tok) = t.next() {
+    for tok in tokens {
         // Флаги-переключатели: +flag / -flag / /flag
         let (sign, flag) = if let Some(f) = tok.strip_prefix('+') {
             ('+', f)
@@ -639,7 +659,19 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
         } else if let Some(f) = tok.strip_prefix('/') {
             ('+', f) // '/' — синоним '+'
         } else {
-            unknown.push(tok);
+            // Позиционный аргумент: адрес сервера (`xfreerdp host`) или
+            // файл подключения `.rdp` (передаётся клиенту как есть).
+            if is_connection_file(&tok) {
+                unknown.push(tok);
+            } else if p.host.is_empty() {
+                let (host, port) = split_host_port(&tok);
+                p.host = host;
+                if port.is_some() {
+                    p.port = port;
+                }
+            } else {
+                unknown.push(tok);
+            }
             continue;
         };
 
@@ -655,14 +687,9 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
             // ---- Подключение ----
             "v" => {
                 if let Some(v) = value {
-                    if let Some((host, port)) = v.rsplit_once(':') {
-                        if !host.is_empty() && port.parse::<u16>().is_ok() && !host.contains("::") {
-                            p.host = host.to_string();
-                            p.port = port.parse().ok();
-                            continue;
-                        }
-                    }
-                    p.host = v;
+                    let (host, port) = split_host_port(&v);
+                    p.host = host;
+                    p.port = port;
                 }
             }
             "port" => p.port = num.and_then(|n| u16::try_from(n).ok()),
@@ -681,12 +708,9 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 }
             }
             "d" => p.domain = value,
-            "p" => {
-                p.password = value;
-                if p.password.is_some() {
-                    p.password_storage = PasswordStorage::ConfigFile;
-                }
-            }
+            // Пароль из команды держим только в памяти: способ хранения
+            // выбирает пользователь в редакторе (по умолчанию — не сохранять).
+            "p" => p.password = value.filter(|v| !v.is_empty()),
             "t" => p.display.title = value,
             "admin" => p.misc.admin_session = sign != '-',
             "timeout" => p.network.timeout = num,
@@ -695,17 +719,21 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
             "f" => p.display.fullscreen = sign != '-',
             "decorations" => p.display.decorations = Some(sign != '-'),
             "dynamic-resolution" => {
-                p.display.size_mode = SizeMode::DynamicResolution;
+                if sign != '-' {
+                    p.display.size_mode = SizeMode::DynamicResolution;
+                }
             }
-            "smart-sizing" => {
-                p.display.size_mode = SizeMode::SmartSizing;
-                if let Some(v) = &value {
+            "smart-sizing" => match value.as_deref() {
+                Some("off") => p.display.size_mode = SizeMode::Default,
+                Some("on") | None => p.display.size_mode = SizeMode::SmartSizing,
+                Some(v) => {
+                    p.display.size_mode = SizeMode::SmartSizing;
                     if let Some((w, h)) = v.split_once('x') {
                         p.display.width = w.parse().ok();
                         p.display.height = h.parse().ok();
                     }
                 }
-            }
+            },
             "w" => {
                 p.display.width = num.map(|n| n as u32);
                 if p.display.size_mode == SizeMode::Default {
@@ -731,8 +759,8 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 }
             }
             "multimon" => {
-                p.display.multimon = true;
-                p.display.multimon_force = value.as_deref() == Some("force");
+                p.display.multimon = sign != '-' && value.as_deref() != Some("off");
+                p.display.multimon_force = p.display.multimon && value.as_deref() == Some("force");
             }
             "span" => p.display.span = sign != '-',
             "monitors" => p.display.monitors = value,
@@ -779,18 +807,24 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
             "jpeg-quality" => p.performance.jpeg_quality = num.map(|n| n as u8),
             "video" => p.performance.video = sign != '-',
             "gfx" => {
-                p.performance.gfx = true;
+                p.performance.gfx = sign != '-';
                 if let Some(v) = &value {
                     for part in v.split(',') {
-                        match part {
-                            "RFX" => p.performance.gfx_codec = Some(GfxCodec::Rfx),
-                            "AVC420" => p.performance.gfx_codec = Some(GfxCodec::Avc420),
-                            "AVC444" => p.performance.gfx_codec = Some(GfxCodec::Avc444),
-                            "progressive" => p.performance.gfx_codec = Some(GfxCodec::Progressive),
-                            s if s.starts_with("thin-client:") => {
-                                p.performance.gfx_thin_client =
-                                    Some(s.ends_with(":on"));
+                        let (name, state) = match part.split_once(':') {
+                            Some((n, s)) => (n, Some(s)),
+                            None => (part, None),
+                        };
+                        let on = state != Some("off");
+                        match name {
+                            "RFX" => p.performance.gfx_codec = on.then_some(GfxCodec::Rfx),
+                            "AVC420" => p.performance.gfx_codec = on.then_some(GfxCodec::Avc420),
+                            "AVC444" => p.performance.gfx_codec = on.then_some(GfxCodec::Avc444),
+                            "progressive" => {
+                                p.performance.gfx_codec = on.then_some(GfxCodec::Progressive)
                             }
+                            "thin-client" => p.performance.gfx_thin_client = Some(on),
+                            // mask:, small-cache: и прочее остаются в
+                            // дополнительных аргументах.
                             _ => {}
                         }
                     }
@@ -877,7 +911,7 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 }
             }
             "sound" => {
-                p.devices.sound = true;
+                p.devices.sound = sign != '-';
                 if let Some(v) = &value {
                     for part in v.split(',') {
                         if let Some(x) = part.strip_prefix("sys:") {
@@ -893,7 +927,7 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 }
             }
             "microphone" => {
-                p.devices.microphone = true;
+                p.devices.microphone = sign != '-';
                 if let Some(v) = &value {
                     for part in v.split(',') {
                         if let Some(x) = part.strip_prefix("sys:") {
@@ -905,19 +939,17 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 }
             }
             "drive" => {
-                if let Some(v) = &value {
-                    if let Some((name, path)) = v.split_once(',') {
-                        p.devices.drives.push(DriveShare {
-                            name: name.to_string(),
-                            path: path.to_string(),
-                        });
-                    }
+                if let Some((name, path)) = value.as_deref().and_then(|v| v.split_once(',')) {
+                    p.devices.drives.push(DriveShare {
+                        name: name.to_string(),
+                        path: path.to_string(),
+                    });
                 }
             }
             "drives" => p.devices.all_drives = sign != '-',
             "home-drive" => p.devices.home_drive = sign != '-',
             "printer" => {
-                p.devices.printer = true;
+                p.devices.printer = sign != '-';
                 if let Some(v) = value {
                     let parts: Vec<&str> = v.split(',').collect();
                     p.devices.printer_name = parts.first().map(|s| s.to_string());
@@ -931,7 +963,10 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                     let parts: Vec<&str> = v.split(',').collect();
                     s.name = parts.first().map(|s| s.to_string());
                     s.path = parts.get(1).map(|s| s.to_string());
-                    s.driver = parts.get(2).filter(|d| **d != "permissive").map(|s| s.to_string());
+                    s.driver = parts
+                        .get(2)
+                        .filter(|d| **d != "permissive")
+                        .map(|s| s.to_string());
                     s.permissive = parts.contains(&"permissive");
                 }
                 p.devices.serial = Some(s);
@@ -946,25 +981,39 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                 p.devices.parallel = Some(s);
             }
             "smartcard" => {
-                p.devices.smartcard_enabled = true;
+                p.devices.smartcard_enabled = sign != '-';
                 p.devices.smartcard = value;
             }
             "usb" => {
-                let mut u = UsbOpts::default();
-                if let Some(v) = value {
-                    for part in v.split(',') {
-                        if part == "auto" {
-                            u.auto_redirect = true;
-                        } else if part == "dbg" {
-                            u.debug = true;
-                        } else if let Some(x) = part.strip_prefix("id:") {
-                            u.ids = Some(x.to_string());
-                        } else if let Some(x) = part.strip_prefix("addr:") {
-                            u.addrs = Some(x.to_string());
+                if sign == '-' {
+                    p.devices.usb = None;
+                } else {
+                    let mut u = UsbOpts::default();
+                    let mut ids = Vec::new();
+                    let mut addrs = Vec::new();
+                    if let Some(v) = value {
+                        for part in v.split(',') {
+                            if part == "auto" {
+                                u.auto_redirect = true;
+                            } else if part == "dbg" {
+                                u.debug = true;
+                            } else if let Some(x) = part.strip_prefix("id:") {
+                                ids.push(x.to_string());
+                            } else if let Some(x) = part.strip_prefix("addr:") {
+                                addrs.push(x.to_string());
+                            }
                         }
                     }
+                    // Несколько устройств храним через запятую; обратно
+                    // разворачиваем в повторяющиеся id:/addr: (см. build_args).
+                    if !ids.is_empty() {
+                        u.ids = Some(ids.join(","));
+                    }
+                    if !addrs.is_empty() {
+                        u.addrs = Some(addrs.join(","));
+                    }
+                    p.devices.usb = Some(u);
                 }
-                p.devices.usb = Some(u);
             }
             "ssh-agent" => p.devices.ssh_agent = sign != '-',
 
@@ -986,12 +1035,13 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
                         if i == 0 {
                             // Современный синтаксис начинается с «g:», устаревший — сразу с адреса.
                             let part = part.strip_prefix("g:").unwrap_or(part);
-                            if let Some((h, port)) = part.rsplit_once(':') {
-                                if !h.is_empty() && port.parse::<u16>().is_ok() {
-                                    gw.host = h.to_string();
-                                    gw.port = port.parse().ok();
-                                    continue;
-                                }
+                            if let Some((h, port)) = part.rsplit_once(':')
+                                && !h.is_empty()
+                                && let Ok(port) = port.parse::<u16>()
+                            {
+                                gw.host = h.to_string();
+                                gw.port = Some(port);
+                                continue;
                             }
                             gw.host = part.to_string();
                         } else if let Some(x) = part.strip_prefix("u:") {
@@ -1119,16 +1169,27 @@ pub fn parse_command(cmdline: &str) -> Result<ImportResult, String> {
         }
     }
 
-    if p.host.is_empty() {
-        return Err("В командной строке не найден адрес сервера (/v:)".into());
+    // Нераспознанные аргументы переносим в профиль до проверки источника
+    // подключения: файл .rdp сам по себе является источником.
+    p.extra_args = unknown.clone();
+    if !has_connection_source(&p) {
+        return Err(
+            "В командной строке не найден адрес сервера: нужен /v:<адрес>, \
+             позиционный адрес или файл .rdp"
+                .into(),
+        );
     }
     if p.name.is_empty() {
-        p.name = p.host.clone();
+        p.name = if p.host.is_empty() {
+            connection_file(&p).unwrap_or_else(|| "Импортированная сессия".into())
+        } else {
+            p.host.clone()
+        };
     }
-    // Нераспознанные аргументы сохраняются в extra_args, чтобы импорт
-    // не терял функциональность исходной команды.
-    p.extra_args = unknown.clone();
-    Ok(ImportResult { profile: p, unknown })
+    Ok(ImportResult {
+        profile: p,
+        unknown,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,9 +1200,314 @@ fn nonempty(s: &Option<String>) -> Option<String> {
     s.as_ref().filter(|s| !s.trim().is_empty()).cloned()
 }
 
-/// Трёхпозиционный переключатель.
-fn tri(v: Option<bool>) -> Option<bool> {
-    v
+/// Первый токен команды — имя/путь клиента FreeRDP (`xfreerdp3`,
+/// `/usr/bin/xfreerdp3`, `./sdl-freerdp`), а не опция.
+fn is_binary_token(tok: &str) -> bool {
+    if tok.starts_with('-') || tok.starts_with('+') {
+        return false;
+    }
+    if !tok.to_lowercase().contains("freerdp") {
+        return false;
+    }
+    // `/usr/bin/xfreerdp3` начинается со слэша, но это путь, а не опция:
+    // у опций слэш только один и в начале.
+    !tok.starts_with('/') || tok[1..].contains('/')
+}
+
+/// Токен — файл подключения `.rdp` (клиент принимает его позиционно).
+fn is_connection_file(tok: &str) -> bool {
+    let lower = tok.to_lowercase();
+    lower.ends_with(".rdp") && !lower.starts_with('-') && !lower.starts_with('+')
+}
+
+/// Файл `.rdp` среди дополнительных аргументов профиля.
+fn connection_file(p: &SessionProfile) -> Option<String> {
+    p.extra_args.iter().find(|a| is_connection_file(a)).cloned()
+}
+
+/// Есть ли в профиле источник подключения: адрес, `/v:` в дополнительных
+/// аргументах или файл `.rdp`.
+pub fn has_connection_source(p: &SessionProfile) -> bool {
+    if !p.host.trim().is_empty() {
+        return true;
+    }
+    p.extra_args.iter().any(|a| {
+        let a = a.trim();
+        a.starts_with("/v:")
+            || a.starts_with("-v:")
+            || a.starts_with("+v:")
+            || is_connection_file(a)
+    })
+}
+
+/// Разбирает адрес вида `host[:port]`, включая `[IPv6]:port`.
+///
+/// Возвращает адрес как есть, если порт не указан или строка не похожа
+/// на `host:port` (например `vsock://5` или `/path/to/pipe`).
+fn split_host_port(v: &str) -> (String, Option<u16>) {
+    if let Some(rest) = v.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, tail)) => (
+                format!("[{host}]"),
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            ),
+            None => (v.to_string(), None),
+        };
+    }
+    if let Some((host, port)) = v.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host.to_string(), Some(port));
+    }
+    (v.to_string(), None)
+}
+
+// ---------------------------------------------------------------------------
+// Проверка профиля перед сохранением и подключением
+// ---------------------------------------------------------------------------
+
+/// Важность замечания к профилю.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Подключение заведомо не заработает — сохранение/запуск блокируются.
+    Error,
+    /// Скорее всего сработает, но параметр может быть проигнорирован клиентом.
+    Warning,
+}
+
+/// Замечание к значению профиля.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileProblem {
+    pub severity: Severity,
+    /// Человекочитаемое имя опции/поля.
+    pub field: String,
+    pub message: String,
+}
+
+impl ProfileProblem {
+    fn error(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            field: field.to_string(),
+            message: message.into(),
+        }
+    }
+
+    fn warning(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            field: field.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// Строка для показа пользователю.
+    pub fn render(&self) -> String {
+        let prefix = match self.severity {
+            Severity::Error => "Ошибка",
+            Severity::Warning => "Предупреждение",
+        };
+        if self.field.is_empty() {
+            format!("{prefix}: {}", self.message)
+        } else {
+            format!("{prefix}: {} — {}", self.field, self.message)
+        }
+    }
+}
+
+/// Ошибки профиля, из-за которых FreeRDP не разберёт командную строку
+/// или подключение не состоится.
+pub fn errors(problems: &[ProfileProblem]) -> Vec<&ProfileProblem> {
+    problems
+        .iter()
+        .filter(|p| p.severity == Severity::Error)
+        .collect()
+}
+
+/// Проверяет значения профиля до сборки команды.
+///
+/// FreeRDP отвергает часть значений (`/scale:200`, `/kbd:layout:us`,
+/// `/gfx:AVC444` в сборке без H.264) вместе со всей командной строкой,
+/// поэтому такие значения нужно ловить заранее.
+///
+/// `gfx_avc` — известна ли поддержка H.264 клиентом (`None` — неизвестно,
+/// проверка пропускается).
+pub fn validate_profile(p: &SessionProfile, gfx_avc: Option<bool>) -> Vec<ProfileProblem> {
+    let mut out = Vec::new();
+    let d = &p.display;
+    let dv = &p.devices;
+    let n = &p.network;
+
+    if p.name.trim().is_empty() {
+        out.push(ProfileProblem::error("Название", "не заполнено"));
+    }
+    if !has_connection_source(p) {
+        out.push(ProfileProblem::error(
+            "Адрес сервера",
+            "не заполнен (или передайте /v: в дополнительных аргументах)",
+        ));
+    }
+
+    if d.width == Some(0) {
+        out.push(ProfileProblem::error("Ширина", "должна быть больше нуля"));
+    }
+    if d.height == Some(0) {
+        out.push(ProfileProblem::error("Высота", "должна быть больше нуля"));
+    }
+    if let Some(pc) = d.percent
+        && !(1..=100).contains(&pc)
+    {
+        out.push(ProfileProblem::error(
+            "Процент экрана",
+            format!("значение {pc} вне диапазона 1–100"),
+        ));
+    }
+    if let Some(o) = d.orientation
+        && ![0, 90, 180, 270].contains(&o)
+    {
+        out.push(ProfileProblem::error(
+            "Ориентация",
+            format!("{o}° не поддерживается: допустимо 0, 90, 180, 270"),
+        ));
+    }
+    if let Some(bpp) = d.bpp
+        && ![8, 15, 16, 24, 32].contains(&bpp)
+    {
+        out.push(ProfileProblem::error(
+            "Глубина цвета",
+            format!("{bpp} бит не поддерживается: допустимо 8, 15, 16, 24, 32"),
+        ));
+    }
+    if let Some(scale) = d.scale
+        && ![100, 140, 180].contains(&scale)
+    {
+        out.push(ProfileProblem::error(
+            "Масштаб",
+            format!("{scale}% не поддерживается клиентом: допустимо 100, 140, 180"),
+        ));
+    }
+    if let Some(layout) = nonempty(&p.input.kbd_layout) {
+        let hex = layout
+            .strip_prefix("0x")
+            .or_else(|| layout.strip_prefix("0X"))
+            .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()));
+        if !hex {
+            out.push(ProfileProblem::error(
+                "Раскладка клавиатуры",
+                format!(
+                    "«{layout}» — FreeRDP 3 принимает только hex-идентификатор \
+                     (например 0x00000409); список: xfreerdp3 /list:kbd"
+                ),
+            ));
+        }
+    }
+    if let Some(level) = p.performance.compression_level
+        && level > 2
+    {
+        out.push(ProfileProblem::error(
+            "Уровень сжатия",
+            format!("{level} вне диапазона 0–2"),
+        ));
+    }
+    if let Some(q) = p.performance.jpeg_quality
+        && q > 100
+    {
+        out.push(ProfileProblem::error(
+            "Качество JPEG",
+            format!("{q} вне диапазона 0–100"),
+        ));
+    }
+    if let Some(level) = n.tls_seclevel
+        && level > 5
+    {
+        out.push(ProfileProblem::error(
+            "Уровень TLS",
+            format!("{level} вне диапазона 0–5"),
+        ));
+    }
+    if p.performance.gfx
+        && gfx_avc == Some(false)
+        && matches!(
+            p.performance.gfx_codec,
+            Some(GfxCodec::Avc420) | Some(GfxCodec::Avc444)
+        )
+    {
+        out.push(ProfileProblem::error(
+            "Кодек GFX",
+            "выбран AVC420/AVC444, но установленный FreeRDP собран без \
+             поддержки H.264 — клиент отклонит всю команду. Выберите RFX или \
+             Progressive",
+        ));
+    }
+    for arg in &p.extra_args {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            out.push(ProfileProblem::warning(
+                "Дополнительные аргументы",
+                "пустая строка",
+            ));
+        } else if arg.contains('\n') || arg.contains('\r') {
+            out.push(ProfileProblem::error(
+                "Дополнительные аргументы",
+                "аргумент содержит перевод строки — пароль перестанет \
+                 скрываться из командной строки",
+            ));
+        }
+    }
+    if dv.clipboard == Some(false)
+        && (dv.clipboard_direction.is_some() || dv.clipboard_files.is_some())
+    {
+        out.push(ProfileProblem::warning(
+            "Буфер обмена",
+            "выключен, но задано направление обмена — направление игнорируется",
+        ));
+    }
+    for drive in &dv.drives {
+        if drive.name.contains(',') || drive.path.contains(',') {
+            out.push(ProfileProblem::warning(
+                "Каталог",
+                format!(
+                    "«{},{}»: запятая разделяет параметры /drive: и будет \
+                     разобрана клиентом неверно",
+                    drive.name, drive.path
+                ),
+            ));
+        }
+    }
+    if let Some(name) = nonempty(&dv.printer_name)
+        && name.contains(',')
+    {
+        out.push(ProfileProblem::warning(
+            "Принтер",
+            "имя содержит запятую — параметры /printer: будут разобраны неверно",
+        ));
+    }
+    if let Some(gw) = &n.gateway
+        && gw.host.trim().is_empty()
+    {
+        out.push(ProfileProblem::warning(
+            "Шлюз",
+            "адрес шлюза пуст — опция /gateway: не будет передана",
+        ));
+    }
+    if p.remote_app.enabled {
+        for (field, value) in [
+            ("Программа", &p.remote_app.program),
+            ("Аргументы (cmd)", &p.remote_app.cmd),
+            ("Рабочий каталог", &p.remote_app.workdir),
+        ] {
+            if nonempty(value).is_some_and(|v| v.contains(',')) {
+                out.push(ProfileProblem::warning(
+                    field,
+                    "значение содержит запятую — параметры /app: будут разобраны \
+                     неверно (используйте дополнительные аргументы)",
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// `+флаг` / `-флаг` для `Option<bool>`.
@@ -1184,6 +1550,7 @@ fn network_str(n: NetworkType) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
@@ -1233,7 +1600,10 @@ mod tests {
         });
         let args = build_args_masked(&p, Some("secret"), true);
         assert!(args.iter().any(|a| a == "/p:••••••••"));
-        assert!(args.iter().any(|a| a.contains("p:••••••••") && a.starts_with("/gateway:")));
+        assert!(
+            args.iter()
+                .any(|a| a.contains("p:••••••••") && a.starts_with("/gateway:"))
+        );
         // Реальные пароли не должны попасть в маскированный вывод.
         assert!(!args.iter().any(|a| a.contains("secret")));
         assert!(!args.iter().any(|a| a.contains("gwpass")));
@@ -1275,8 +1645,14 @@ mod tests {
         let mut p = SessionProfile::default();
         p.host = "h".into();
         p.devices.drives = vec![
-            DriveShare { name: "home".into(), path: "/home/user".into() },
-            DriveShare { name: "media".into(), path: "/mnt/media".into() },
+            DriveShare {
+                name: "home".into(),
+                path: "/home/user".into(),
+            },
+            DriveShare {
+                name: "media".into(),
+                path: "/mnt/media".into(),
+            },
         ];
         p.devices.printer = true;
         p.devices.printer_name = Some("HP".into());
@@ -1309,10 +1685,11 @@ mod tests {
             password: Some("pw1".into()),
             usage_method: Some("direct".into()),
             gw_type: Some("http".into()),
-            ..Default::default()
         });
         let args = build_args(&p, None);
-        assert!(args.contains(&"/gateway:g:gw.corp.io:443,u:u1,d:D1,p:pw1,usage-method:direct,type:http".to_string()));
+        assert!(args.contains(
+            &"/gateway:g:gw.corp.io:443,u:u1,d:D1,p:pw1,usage-method:direct,type:http".to_string()
+        ));
     }
 
     #[test]
@@ -1379,9 +1756,17 @@ mod tests {
     #[test]
     fn import_unknown_goes_to_extra() {
         let res = parse_command("/v:h /vmconnect:ABC /tune:x:1 /rdp2tcp:/usr/bin/rdp2tcp").unwrap();
-        assert!(res.profile.extra_args.contains(&"/vmconnect:ABC".to_string()));
+        assert!(
+            res.profile
+                .extra_args
+                .contains(&"/vmconnect:ABC".to_string())
+        );
         assert!(res.profile.extra_args.contains(&"/tune:x:1".to_string()));
-        assert!(res.profile.extra_args.contains(&"/rdp2tcp:/usr/bin/rdp2tcp".to_string()));
+        assert!(
+            res.profile
+                .extra_args
+                .contains(&"/rdp2tcp:/usr/bin/rdp2tcp".to_string())
+        );
     }
 
     #[test]
@@ -1449,5 +1834,291 @@ mod tests {
         assert_eq!(q.network.security_protocol, Some(SecurityProtocol::Nla));
         assert!(q.performance.rfx);
         assert!(res.unknown.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests_fixes {
+    use super::*;
+
+    fn profile() -> SessionProfile {
+        let mut p = SessionProfile::default();
+        p.name = "t".into();
+        p.host = "h".into();
+        p
+    }
+
+    // ---- Импорт: имя бинарника, позиционный адрес, файл .rdp ----------------
+
+    #[test]
+    fn import_binary_with_absolute_path() {
+        let res = parse_command("/usr/bin/xfreerdp3 /v:host.io /u:user").unwrap();
+        assert_eq!(res.profile.host, "host.io");
+        assert!(
+            res.profile.extra_args.is_empty(),
+            "{:?}",
+            res.profile.extra_args
+        );
+    }
+
+    #[test]
+    fn import_binary_plain_and_relative() {
+        for cmd in ["xfreerdp3 /v:h", "./sdl-freerdp /v:h", "wlfreerdp /v:h"] {
+            let res = parse_command(cmd).unwrap();
+            assert_eq!(res.profile.host, "h", "{cmd}");
+            assert!(res.profile.extra_args.is_empty(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn import_positional_host() {
+        let res = parse_command("xfreerdp3 /u:user rdp.example.com").unwrap();
+        assert_eq!(res.profile.host, "rdp.example.com");
+        assert!(res.profile.extra_args.is_empty());
+    }
+
+    #[test]
+    fn import_positional_host_with_port() {
+        let res = parse_command("xfreerdp3 /u:user 10.0.0.5:4489").unwrap();
+        assert_eq!(res.profile.host, "10.0.0.5");
+        assert_eq!(res.profile.port, Some(4489));
+    }
+
+    #[test]
+    fn import_connection_file_positional() {
+        let res = parse_command("xfreerdp3 /p:pw conn.rdp").unwrap();
+        assert_eq!(res.profile.host, "");
+        assert_eq!(res.profile.extra_args, vec!["conn.rdp"]);
+        assert_eq!(res.profile.name, "conn.rdp");
+    }
+
+    #[test]
+    fn import_without_source_is_error() {
+        assert!(parse_command("/u:user").is_err());
+    }
+
+    // ---- Импорт: пароль и знак «-» ----------------------------------------
+
+    #[test]
+    fn import_password_stays_in_memory() {
+        let res = parse_command("/v:h /p:secret").unwrap();
+        assert_eq!(res.profile.password, Some("secret".into()));
+        assert_eq!(res.profile.password_storage, PasswordStorage::DoNotSave);
+    }
+
+    #[test]
+    fn import_empty_password() {
+        let res = parse_command("/v:h /p:").unwrap();
+        assert_eq!(res.profile.password, None);
+    }
+
+    #[test]
+    fn import_negative_toggles() {
+        let res = parse_command(
+            "/v:h -multimon -gfx -sound -microphone -printer -smartcard -usb -dynamic-resolution",
+        )
+        .unwrap();
+        let p = res.profile;
+        assert!(!p.display.multimon);
+        assert!(!p.performance.gfx);
+        assert!(!p.devices.sound);
+        assert!(!p.devices.microphone);
+        assert!(!p.devices.printer);
+        assert!(!p.devices.smartcard_enabled);
+        assert!(p.devices.usb.is_none());
+        assert_eq!(p.display.size_mode, SizeMode::Default);
+    }
+
+    #[test]
+    fn import_positive_toggles_and_values() {
+        let res =
+            parse_command("/v:h +multimon /smart-sizing:off /gfx:RFX:off,thin-client:on").unwrap();
+        let p = res.profile;
+        assert!(p.display.multimon);
+        assert_eq!(p.display.size_mode, SizeMode::Default);
+        assert_eq!(p.performance.gfx_codec, None);
+        assert_eq!(p.performance.gfx_thin_client, Some(true));
+    }
+
+    #[test]
+    fn import_usb_multiple_devices() {
+        let res = parse_command("/v:h /usb:id:a:b#c:d,addr:04:0c,id:e:f#g:h,auto,dbg").unwrap();
+        let usb = res.profile.devices.usb.unwrap();
+        assert_eq!(usb.ids.as_deref(), Some("a:b#c:d,e:f#g:h"));
+        assert_eq!(usb.addrs.as_deref(), Some("04:0c"));
+        assert!(usb.auto_redirect && usb.debug);
+    }
+
+    // ---- Сборка аргументов -------------------------------------------------
+
+    #[test]
+    fn build_explicit_true_flags() {
+        let mut p = profile();
+        p.display.decorations = Some(true);
+        p.display.grab_keyboard = Some(true);
+        p.display.toggle_fullscreen = Some(true);
+        p.devices.clipboard = Some(true);
+        p.input.mouse_motion = Some(true);
+        p.performance.suppress_output = Some(true);
+        let a = build_args(&p, None);
+        for f in [
+            "+decorations",
+            "+grab-keyboard",
+            "+toggle-fullscreen",
+            "+clipboard",
+            "+mouse-motion",
+            "+suppress-output",
+        ] {
+            assert!(a.contains(&f.to_string()), "{f} отсутствует в {a:?}");
+        }
+    }
+
+    #[test]
+    fn build_false_flags() {
+        let mut p = profile();
+        p.display.decorations = Some(false);
+        p.devices.clipboard = Some(false);
+        p.input.mouse_motion = Some(false);
+        let a = build_args(&p, None);
+        for f in ["-decorations", "-clipboard", "-mouse-motion"] {
+            assert!(a.contains(&f.to_string()), "{f} отсутствует в {a:?}");
+        }
+    }
+
+    #[test]
+    fn build_clipboard_direction_implies_enabled() {
+        let mut p = profile();
+        p.devices.clipboard = Some(true);
+        p.devices.clipboard_direction = Some(Direction::Local);
+        let a = build_args(&p, None);
+        assert!(a.contains(&"/clipboard:direction-to:local".to_string()));
+        assert!(!a.contains(&"+clipboard".to_string()));
+    }
+
+    #[test]
+    fn build_usb_multi_prefixed() {
+        let mut p = profile();
+        p.devices.usb = Some(UsbOpts {
+            ids: Some("a:b#c:d,e:f#g:h".into()),
+            addrs: Some("04:0c,05:0d".into()),
+            auto_redirect: true,
+            ..Default::default()
+        });
+        let a = build_args(&p, None);
+        assert!(
+            a.contains(&"/usb:id:a:b#c:d,id:e:f#g:h,addr:04:0c,addr:05:0d,auto".to_string()),
+            "{a:?}"
+        );
+    }
+
+    // ---- Адрес и порт ------------------------------------------------------
+
+    #[test]
+    fn split_host_port_cases() {
+        assert_eq!(split_host_port("h"), ("h".into(), None));
+        assert_eq!(split_host_port("h:3390"), ("h".into(), Some(3390)));
+        assert_eq!(split_host_port("[::1]:3390"), ("[::1]".into(), Some(3390)));
+        assert_eq!(split_host_port("[::1]"), ("[::1]".into(), None));
+        assert_eq!(split_host_port("::1"), ("::1".into(), None));
+        assert_eq!(split_host_port("vsock://5"), ("vsock://5".into(), None));
+        assert_eq!(split_host_port("/tmp/pipe"), ("/tmp/pipe".into(), None));
+        assert_eq!(split_host_port("h:notaport"), ("h:notaport".into(), None));
+    }
+
+    #[test]
+    fn connection_source_detection() {
+        let mut p = SessionProfile::default();
+        assert!(!has_connection_source(&p));
+        p.extra_args = vec!["/v:from-extra".into()];
+        assert!(has_connection_source(&p));
+        p.extra_args = vec!["conn.rdp".into()];
+        assert!(has_connection_source(&p));
+        p.extra_args.clear();
+        p.host = "h".into();
+        assert!(has_connection_source(&p));
+    }
+
+    // ---- Валидация ---------------------------------------------------------
+
+    #[test]
+    fn validate_accepts_defaults() {
+        let mut p = SessionProfile::new("ok");
+        p.host = "rdp.example.com".into();
+        assert!(errors(&validate_profile(&p, None)).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_scale_outside_client_set() {
+        let mut p = profile();
+        p.display.scale = Some(200);
+        let problems = validate_profile(&p, None);
+        let e = errors(&problems);
+        assert_eq!(e.len(), 1);
+        assert!(e[0].message.contains("100, 140, 180"), "{}", e[0].message);
+        p.display.scale = Some(140);
+        assert!(errors(&validate_profile(&p, None)).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_layout_name() {
+        let mut p = profile();
+        p.input.kbd_layout = Some("us".into());
+        assert_eq!(errors(&validate_profile(&p, None)).len(), 1);
+        p.input.kbd_layout = Some("0x00000409".into());
+        assert!(errors(&validate_profile(&p, None)).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_avc_without_h264() {
+        let mut p = profile();
+        p.performance.gfx = true;
+        p.performance.gfx_codec = Some(GfxCodec::Avc444);
+        assert!(
+            errors(&validate_profile(&p, None)).is_empty(),
+            "без пробы не блокируем"
+        );
+        assert_eq!(errors(&validate_profile(&p, Some(false))).len(), 1);
+        assert!(errors(&validate_profile(&p, Some(true))).is_empty());
+        p.performance.gfx_codec = Some(GfxCodec::Rfx);
+        assert!(errors(&validate_profile(&p, Some(false))).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_bad_numbers_and_newlines() {
+        let mut p = profile();
+        p.display.bpp = Some(20);
+        p.display.orientation = Some(45);
+        p.display.percent = Some(0);
+        p.display.width = Some(0);
+        p.network.tls_seclevel = Some(9);
+        p.performance.compression_level = Some(9);
+        p.performance.jpeg_quality = Some(101);
+        p.extra_args = vec!["/foo\n/p:secret".into(), "".into()];
+        let problems = validate_profile(&p, None);
+        let e = errors(&problems);
+        assert_eq!(
+            e.len(),
+            8,
+            "{:?}",
+            e.iter().map(|p| p.render()).collect::<Vec<_>>()
+        );
+        let all = validate_profile(&p, None);
+        assert!(all.iter().any(|p| p.severity == Severity::Warning));
+    }
+
+    #[test]
+    fn validate_warns_about_commas_and_clipboard_conflict() {
+        let mut p = profile();
+        p.devices.clipboard = Some(false);
+        p.devices.clipboard_direction = Some(Direction::Local);
+        p.devices.drives = vec![DriveShare {
+            name: "a,b".into(),
+            path: "/tmp".into(),
+        }];
+        let all = validate_profile(&p, None);
+        assert!(errors(&all).is_empty());
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|p| p.severity == Severity::Warning));
     }
 }
