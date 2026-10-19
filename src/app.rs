@@ -431,11 +431,129 @@ impl App {
             button.connect_clicked(move |_| this.toggle_group(&key));
         }
 
+        // Правый клик по заголовку — переименование и удаление группы.
+        if let Some(group) = name {
+            let popover = gtk::Popover::new();
+            popover.set_parent(&button);
+            let content = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .build();
+            let rename = gtk::Button::with_label("Переименовать группу…");
+            let remove = gtk::Button::with_label("Удалить группу");
+            for b in [&rename, &remove] {
+                b.set_has_frame(false);
+                content.append(b);
+            }
+            popover.set_child(Some(&content));
+            {
+                let this = self.clone();
+                let popover = popover.clone();
+                let group = group.to_string();
+                rename.connect_clicked(move |_| {
+                    popover.popdown();
+                    this.rename_group(&group);
+                });
+            }
+            {
+                let this = self.clone();
+                let popover = popover.clone();
+                let group = group.to_string();
+                remove.connect_clicked(move |_| {
+                    popover.popdown();
+                    this.delete_group(&group);
+                });
+            }
+            let gesture = gtk::GestureClick::builder().button(3).build();
+            {
+                let popover = popover.clone();
+                gesture.connect_pressed(move |_, _, x, y| {
+                    popover
+                        .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                    popover.popup();
+                });
+            }
+            button.add_controller(gesture);
+        }
+
         gtk::ListBoxRow::builder()
             .child(&button)
             .selectable(false)
             .activatable(false)
             .build()
+    }
+
+    /// Переименовывает группу у всех её сессий.
+    fn rename_group(self: &Rc<Self>, old: &str) {
+        let dialog = widgets::ActionDialog::new(
+            Some(&self.window),
+            "Переименовать группу",
+            "Переименовать",
+            420,
+        );
+        let page = widgets::form_page();
+        let entry = widgets::entry("Имя группы", old);
+        page.append(&widgets::row_for(&page, "Новое имя", &entry, None));
+        dialog.set_content(&page);
+        {
+            let this = self.clone();
+            let old = old.to_string();
+            dialog.on_ok(move || {
+                let new = entry.text().trim().to_string();
+                if new.is_empty() || new == old {
+                    return;
+                }
+                {
+                    let mut sessions = this.sessions.borrow_mut();
+                    for profile in sessions.iter_mut() {
+                        if profile.group.as_deref().map(str::trim) == Some(old.as_str()) {
+                            profile.group = Some(new.clone());
+                        }
+                    }
+                }
+                // Свёрнутость переносим на новое имя.
+                {
+                    let mut collapsed = this.collapsed.borrow_mut();
+                    if collapsed.remove(&old) {
+                        collapsed.insert(new.clone());
+                    }
+                }
+                this.persist();
+                this.refresh();
+            });
+        }
+        dialog.present();
+    }
+
+    /// Удаляет группу: её сессии остаются и переходят в «Без группы».
+    fn delete_group(self: &Rc<Self>, group: &str) {
+        let this = self.clone();
+        let group = group.to_string();
+        let message =
+            format!("Сессии группы «{group}» останутся в списке, но перейдут в «Без группы».");
+        widgets::confirm_dialog(
+            Some(&self.window),
+            "Удалить группу",
+            &message,
+            &["Отмена", "Удалить группу"],
+            0,
+            move |choice| {
+                if choice != 1 {
+                    return;
+                }
+                {
+                    let mut sessions = this.sessions.borrow_mut();
+                    for profile in sessions.iter_mut() {
+                        if profile.group.as_deref().map(str::trim) == Some(group.as_str()) {
+                            profile.group = None;
+                        }
+                    }
+                }
+                this.collapsed.borrow_mut().remove(&group);
+                this.persist();
+                this.refresh();
+            },
+        );
     }
 
     /// Сворачивает или разворачивает группу и запоминает состояние.
