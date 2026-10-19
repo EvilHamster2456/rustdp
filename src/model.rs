@@ -468,6 +468,8 @@ pub struct SessionProfile {
     pub name: String,
     /// Группа в списке сессий (необязательно).
     pub group: Option<String>,
+    /// Не открывать окно журнала для этой сессии.
+    pub hide_log: bool,
     /// Адрес сервера (хост|IP|URL).
     pub host: String,
     /// Порт (если не указан в `host`).
@@ -495,6 +497,7 @@ impl Default for SessionProfile {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
             group: None,
+            hide_log: false,
             host: String::new(),
             port: None,
             username: None,

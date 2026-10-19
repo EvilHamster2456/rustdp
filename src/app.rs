@@ -42,6 +42,8 @@ pub struct App {
     collapsed: RefCell<std::collections::BTreeSet<String>>,
     /// Зарегистрирован ли значок в области уведомлений.
     tray_installed: std::cell::Cell<bool>,
+    /// Идёт настоящий выход (а не сворачивание в трей).
+    quitting: std::cell::Cell<bool>,
 }
 
 impl App {
@@ -89,16 +91,12 @@ impl App {
         let settings_item = gio::MenuItem::new(Some("Настройки"), None);
         settings_item.set_action_and_target_value(Some("app.settings"), None);
         menu.append_item(&settings_item);
+        let quit_item = gio::MenuItem::new(Some("Выход"), None);
+        quit_item.set_action_and_target_value(Some("app.quit"), None);
+        menu.append_item(&quit_item);
         let about_item = gio::MenuItem::new(Some("О приложении"), None);
         about_item.set_action_and_target_value(Some("app.about"), None);
         menu.append_item(&about_item);
-        let tray_btn = gtk::Button::builder()
-            // Отдельная иконка: не путать с системной кнопкой «свернуть окно».
-            .icon_name("go-bottom-symbolic")
-            .tooltip_text("Свернуть в трей")
-            .build();
-        header.pack_end(&tray_btn);
-
         let menu_btn = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Меню приложения")
@@ -187,16 +185,11 @@ impl App {
             load_error: RefCell::new(load_error),
             collapsed: RefCell::new(collapsed),
             tray_installed: std::cell::Cell::new(false),
+            quitting: std::cell::Cell::new(false),
         });
 
         register_actions(&this);
         register_menu_actions(&this, app);
-
-        // Свернуть окно в трей.
-        {
-            let this = this.clone();
-            tray_btn.connect_clicked(move |_| this.minimize_to_tray());
-        }
 
         // Новая сессия.
         {
@@ -269,6 +262,14 @@ impl App {
         {
             let this = this.clone();
             window.connect_close_request(move |win| {
+                // По умолчанию «Закрыть» прячет окно в трей; настоящий выход —
+                // через меню «Выход» или с выключенной настройкой.
+                if !this.quitting.get()
+                    && this.settings.borrow().close_to_tray
+                    && this.hide_to_tray()
+                {
+                    return glib::Propagation::Stop;
+                }
                 let running = this
                     .connections
                     .borrow()
@@ -654,25 +655,22 @@ impl App {
         }
     }
 
-    /// Скрывает окно, оставляя значок в области уведомлений.
+    /// Прячет окно в область уведомлений.
     ///
-    /// Если области уведомлений нет, окно не скрываем: иначе его было бы
-    /// не вернуть (кроме повторного запуска приложения).
-    fn minimize_to_tray(self: &Rc<Self>) {
+    /// Возвращает `false`, если значок поставить не удалось: тогда окно
+    /// скрывать нельзя, иначе его было бы не вернуть.
+    fn hide_to_tray(self: &Rc<Self>) -> bool {
         if !self.tray_installed.get() {
             match crate::tray::install("RustDP") {
                 Ok(()) => self.tray_installed.set(true),
                 Err(error) => {
-                    widgets::error_dialog(
-                        Some(&self.window),
-                        "Область уведомлений недоступна",
-                        &format!("{error}\n\nОкно не будет скрыто."),
-                    );
-                    return;
+                    eprintln!("rustdp: значок в области уведомлений недоступен: {error}");
+                    return false;
                 }
             }
         }
         self.window.set_visible(false);
+        true
     }
 
     /// Мягко останавливает активное подключение сессии.
@@ -967,7 +965,7 @@ impl App {
             password,
             &settings,
             &warnings,
-            settings.show_log,
+            settings.show_log && !profile.hide_log,
             events,
         ) {
             Ok(conn) => {
@@ -1026,6 +1024,12 @@ impl App {
             &hide_switch,
             Some("Передавать аргументы (включая пароль) через переменную окружения, чтобы их не было видно в списке процессов. Отключайте только для отладки."),
         ));
+        let tray_switch = widgets::switch(settings.close_to_tray);
+        page.append(&widgets::row(
+            "Закрывать в трей",
+            &tray_switch,
+            Some("Кнопка закрытия окна прячет приложение в область уведомлений, а не выходит. Выход — через это же меню, пункт «Выход»."),
+        ));
         let log_switch = widgets::switch(settings.show_log);
         page.append(&widgets::row(
             "Окно журнала",
@@ -1078,12 +1082,14 @@ impl App {
             let binary_entry = binary_entry.clone();
             let hide_switch = hide_switch.clone();
             let log_switch = log_switch.clone();
+            let tray_switch = tray_switch.clone();
             let confirm_switch = confirm_switch.clone();
             dialog.on_ok(move || {
                 let mut settings = this.settings.borrow_mut();
                 settings.freerdp_binary = binary_entry.text().trim().to_string();
                 settings.hide_cmdline = hide_switch.is_active();
                 settings.show_log = log_switch.is_active();
+                settings.close_to_tray = tray_switch.is_active();
                 settings.confirm_quit_active = confirm_switch.is_active();
                 let snapshot = settings.clone();
                 drop(settings);
@@ -1253,6 +1259,16 @@ fn register_actions(app: &Rc<App>) {
 }
 
 fn register_menu_actions(app: &Rc<App>, application: &gtk::Application) {
+    let quit = gio::SimpleAction::new("quit", None);
+    {
+        let this = app.clone();
+        quit.connect_activate(move |_, _| {
+            // Настоящий выход: закрытие окна не должно свернуть его в трей.
+            this.quitting.set(true);
+            this.window.close();
+        });
+    }
+    application.add_action(&quit);
     let import = gio::SimpleAction::new("import", None);
     {
         let this = app.clone();

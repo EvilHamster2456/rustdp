@@ -229,6 +229,8 @@ pub struct Settings {
     pub collapsed_groups: Vec<String>,
     /// Открывать окно журнала при подключении.
     pub show_log: bool,
+    /// Закрывать окно в область уведомлений вместо выхода.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -239,6 +241,7 @@ impl Default for Settings {
             confirm_quit_active: true,
             collapsed_groups: Vec::new(),
             show_log: true,
+            close_to_tray: true,
         }
     }
 }

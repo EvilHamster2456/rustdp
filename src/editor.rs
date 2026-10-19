@@ -272,6 +272,21 @@ impl Editor {
                 }
             });
 
+            // Журнал: для этой сессии окно можно не открывать.
+            let hide_log_switch = widgets::switch(profile.hide_log);
+            page.append(&widgets::row_for(
+                &page,
+                "Не открывать журнал",
+                &hide_log_switch,
+                Some("Не показывать окно с выводом клиента для этой сессии (даже если журнал включён в настройках)"),
+            ));
+            editor.register_setter({
+                let switch = hide_log_switch.clone();
+                move |p| {
+                    p.hide_log = switch.is_active();
+                }
+            });
+
             page.append(&widgets::row_for(
                 &page,
                 "Пароль",
