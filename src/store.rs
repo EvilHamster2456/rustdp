@@ -474,6 +474,7 @@ mod tests {
 
         let mut p = SessionProfile::new("nested");
         p.host = "rdp.example.com".into();
+        p.group = Some("Рабочие".into());
         p.performance.gfx = true;
         p.performance.gfx_codec = Some(GfxCodec::Avc444);
         p.devices.drives = vec![DriveShare {
@@ -497,6 +498,8 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].performance.gfx_codec, Some(GfxCodec::Avc444));
         assert_eq!(loaded[0].devices.drives[0].path, "/home/user");
+        assert_eq!(loaded[0].group.as_deref(), Some("Рабочие"));
+        assert!(loaded[0].has_group());
         assert_eq!(loaded[0].remote_app.program.as_deref(), Some("||notepad"));
         let _ = fs::remove_dir_all(&dir);
     }

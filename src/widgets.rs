@@ -17,6 +17,10 @@ pub const APP_CSS: &str = r#"
     font-weight: 700;
     opacity: 0.75;
 }
+.group-header {
+    font-weight: 700;
+    opacity: 0.65;
+}
 .badge-active {
     color: @success_color;
     font-weight: 700;

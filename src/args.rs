@@ -1343,6 +1343,18 @@ pub fn validate_profile(p: &SessionProfile, gfx_avc: Option<bool>) -> Vec<Profil
     if p.name.trim().is_empty() {
         out.push(ProfileProblem::error("Название", "не заполнено"));
     }
+    if let Some(group) = &p.group {
+        let group = group.trim();
+        if group.chars().count() > 64 {
+            out.push(ProfileProblem::error("Группа", "имя длиннее 64 символов"));
+        }
+        if group.contains(['\n', '\r', '\t']) {
+            out.push(ProfileProblem::error(
+                "Группа",
+                "имя не должно содержать переводы строк и табуляцию",
+            ));
+        }
+    }
     if !has_connection_source(p) {
         out.push(ProfileProblem::error(
             "Адрес сервера",

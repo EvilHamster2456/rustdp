@@ -52,13 +52,14 @@ impl Editor {
     pub fn open(
         parent: &impl IsA<gtk::Window>,
         profile: SessionProfile,
+        groups: Vec<String>,
         on_save: Box<dyn Fn(SessionProfile) + 'static>,
     ) {
         let binary_name = store::resolve_freerdp(&store::load_settings())
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "xfreerdp3".into());
 
-        let editor = Rc::new(Self::build(parent, profile, binary_name));
+        let editor = Rc::new(Self::build(parent, profile, groups, binary_name));
         Editor::wire(&editor, on_save);
         editor.hold_alive();
         editor.window.present();
@@ -95,6 +96,7 @@ impl Editor {
     fn build(
         parent: &impl IsA<gtk::Window>,
         profile: SessionProfile,
+        groups: Vec<String>,
         binary_name: String,
     ) -> Editor {
         let window = gtk::Window::builder()
@@ -226,6 +228,49 @@ impl Editor {
                 profile.domain.as_deref(),
                 |p, v| p.domain = v,
             );
+
+            // Группа: свободный ввод плюс выбор из уже существующих.
+            let group_entry = widgets::entry(
+                "Например: Рабочие",
+                profile.group.as_deref().unwrap_or_default(),
+            );
+            let group_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .build();
+            group_box.append(&group_entry);
+            if !groups.is_empty() {
+                let mut options = vec!["Из существующих…"];
+                options.extend(groups.iter().map(String::as_str));
+                let picker = widgets::combo(&options, 0);
+                {
+                    let entry = group_entry.clone();
+                    let groups = groups.clone();
+                    picker.connect_selected_notify(move |c| {
+                        let selected = c.selected() as usize;
+                        if selected > 0
+                            && let Some(group) = groups.get(selected - 1)
+                        {
+                            entry.set_text(group);
+                            c.set_selected(0);
+                        }
+                    });
+                }
+                group_box.append(&picker);
+            }
+            page.append(&widgets::row_for(
+                &page,
+                "Группа",
+                &group_box,
+                Some("Имя группы в списке сессий; пусто — без группы"),
+            ));
+            editor.register_setter({
+                let entry = group_entry.clone();
+                move |p| {
+                    let group = entry.text().trim().to_string();
+                    p.group = if group.is_empty() { None } else { Some(group) };
+                }
+            });
 
             page.append(&widgets::row_for(
                 &page,
@@ -2301,7 +2346,12 @@ mod tests {
         }
         let parent = gtk::Window::new();
         let build = |profile: SessionProfile| -> Rc<Editor> {
-            Rc::new(Editor::build(&parent, profile, "xfreerdp3".into()))
+            Rc::new(Editor::build(
+                &parent,
+                profile,
+                Vec::new(),
+                "xfreerdp3".into(),
+            ))
         };
 
         // 1. Пустое название — ошибка, сохранение блокируется.
@@ -2376,7 +2426,12 @@ mod tests {
         let parent = gtk::Window::new();
         let mut profile = SessionProfile::new("by-button");
         profile.host = "rdp.example.com".into();
-        let editor = Rc::new(Editor::build(&parent, profile, "xfreerdp3".into()));
+        let editor = Rc::new(Editor::build(
+            &parent,
+            profile,
+            Vec::new(),
+            "xfreerdp3".into(),
+        ));
         let saved_by_button: Rc<RefCell<Option<SessionProfile>>> = Rc::new(RefCell::new(None));
         {
             let saved = saved_by_button.clone();

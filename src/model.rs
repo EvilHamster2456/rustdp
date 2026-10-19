@@ -466,6 +466,8 @@ pub struct SessionProfile {
     pub id: String,
     /// Отображаемое имя.
     pub name: String,
+    /// Группа в списке сессий (необязательно).
+    pub group: Option<String>,
     /// Адрес сервера (хост|IP|URL).
     pub host: String,
     /// Порт (если не указан в `host`).
@@ -492,6 +494,7 @@ impl Default for SessionProfile {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
+            group: None,
             host: String::new(),
             port: None,
             username: None,
@@ -527,6 +530,14 @@ impl SessionProfile {
             },
             ..Default::default()
         }
+    }
+
+    /// Задана ли у сессии непустая группа.
+    pub fn has_group(&self) -> bool {
+        self.group
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|group| !group.is_empty())
     }
 
     /// Краткая подпись для списка: «host • user@domain».

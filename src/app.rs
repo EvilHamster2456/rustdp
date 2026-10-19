@@ -31,7 +31,8 @@ pub struct App {
     connections: RefCell<Vec<SpawnedConnection>>,
     list: gtk::ListBox,
     /// Идентификаторы профилей, отображаемых в списке (в порядке строк).
-    row_ids: RefCell<Vec<String>>,
+    /// Идентификаторы профилей по строкам списка (`None` — заголовок группы).
+    row_ids: RefCell<Vec<Option<String>>>,
     subtitle: gtk::Label,
     filter: RefCell<String>,
     settings: RefCell<store::Settings>,
@@ -199,7 +200,7 @@ impl App {
                 // Заимствование снимаем до connect_profile: тот может
                 // синхронно вызвать refresh(), который берёт row_ids
                 // изменяемо (иначе — паника RefCell).
-                let id = this.row_ids.borrow().get(idx).cloned();
+                let id = this.row_ids.borrow().get(idx).cloned().flatten();
                 if let Some(id) = id {
                     this.connect_profile(&id);
                 }
@@ -310,28 +311,26 @@ impl App {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
-        let mut row_ids = Vec::new();
+        let mut row_ids: Vec<Option<String>> = Vec::new();
         let filter = self.filter.borrow().clone();
         {
             let sessions = self.sessions.borrow();
             let connections = self.connections.borrow();
-            for profile in sessions.iter() {
-                let hay = format!(
-                    "{} {} {}",
-                    profile.name,
-                    profile.host,
-                    profile.username.as_deref().unwrap_or("")
-                )
-                .to_lowercase();
-                if !filter.is_empty() && !hay.contains(&filter) {
-                    continue;
+            // Заголовки групп показываем только если группы вообще используются.
+            let show_headers = sessions.iter().any(SessionProfile::has_group);
+            for group in group_sessions(&sessions, &filter) {
+                if show_headers {
+                    self.list
+                        .append(&self.build_group_header(group.name.as_deref()));
+                    row_ids.push(None);
                 }
-                let active = connections
-                    .iter()
-                    .any(|c| c.profile_id == profile.id && c.is_running());
-                let row = self.build_row(profile, active);
-                self.list.append(&row);
-                row_ids.push(profile.id.clone());
+                for profile in group.sessions {
+                    let active = connections
+                        .iter()
+                        .any(|c| c.profile_id == profile.id && c.is_running());
+                    self.list.append(&self.build_row(profile, active));
+                    row_ids.push(Some(profile.id.clone()));
+                }
             }
         }
         *self.row_ids.borrow_mut() = row_ids;
@@ -349,6 +348,24 @@ impl App {
             sessions_count(total)
         };
         self.subtitle.set_text(&text);
+    }
+
+    /// Заголовок группы в списке.
+    fn build_group_header(&self, name: Option<&str>) -> gtk::ListBoxRow {
+        let label = gtk::Label::builder()
+            .label(name.unwrap_or("Без группы"))
+            .halign(gtk::Align::Start)
+            .xalign(0.0)
+            .css_classes(["group-header"])
+            .margin_start(14)
+            .margin_top(10)
+            .margin_bottom(2)
+            .build();
+        gtk::ListBoxRow::builder()
+            .child(&label)
+            .selectable(false)
+            .activatable(false)
+            .build()
     }
 
     /// Строка списка для одного профиля.
@@ -411,6 +428,7 @@ impl App {
         add("Подключить", "sess.connect", &profile.id);
         add("Редактировать", "sess.edit", &profile.id);
         add("Дублировать", "sess.duplicate", &profile.id);
+        add("Группа…", "sess.group", &profile.id);
         let danger = gio::Menu::new();
         let del = gio::MenuItem::new(Some("Удалить"), None);
         del.set_action_and_target_value(
@@ -502,18 +520,105 @@ impl App {
         }
     }
 
+    /// Существующие группы (по алфавиту, без повторов).
+    fn known_groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = self
+            .sessions
+            .borrow()
+            .iter()
+            .filter_map(|p| {
+                p.group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+        groups.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+        groups
+    }
+
     /// Открывает редактор новой сессии.
     pub fn new_session(self: &Rc<Self>) {
         let profile = SessionProfile::new("");
         let this = self.clone();
-        Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+        Editor::open(
+            &self.window,
+            profile,
+            self.known_groups(),
+            Box::new(move |p| this.upsert(p)),
+        );
     }
 
     fn edit_session(self: &Rc<Self>, id: &str) {
         if let Some(profile) = self.find_session(id) {
             let this = self.clone();
-            Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+            Editor::open(
+                &self.window,
+                profile,
+                self.known_groups(),
+                Box::new(move |p| this.upsert(p)),
+            );
         }
+    }
+
+    /// Диалог переноса сессии в группу.
+    fn assign_group(self: &Rc<Self>, id: &str) {
+        let Some(profile) = self.find_session(id) else {
+            return;
+        };
+        let groups = self.known_groups();
+        let dialog =
+            widgets::ActionDialog::new(Some(&self.window), "Группа сессии", "Сохранить", 420);
+
+        let page = widgets::form_page();
+        let entry = widgets::entry("Без группы", profile.group.as_deref().unwrap_or_default());
+        page.append(&widgets::row_for(
+            &page,
+            "Группа",
+            &entry,
+            Some("Имя группы; пустое поле — сессия без группы"),
+        ));
+        if !groups.is_empty() {
+            let mut options = vec!["Из существующих…"];
+            options.extend(groups.iter().map(String::as_str));
+            let picker = widgets::combo(&options, 0);
+            page.append(&widgets::row_for(&page, "Существующие", &picker, None));
+            {
+                let entry = entry.clone();
+                let groups = groups.clone();
+                picker.connect_selected_notify(move |c| {
+                    let selected = c.selected() as usize;
+                    if selected > 0
+                        && let Some(group) = groups.get(selected - 1)
+                    {
+                        entry.set_text(group);
+                        c.set_selected(0);
+                    }
+                });
+            }
+        }
+        dialog.set_content(&page);
+
+        {
+            let this = self.clone();
+            let entry = entry.clone();
+            let id = id.to_string();
+            dialog.on_ok(move || {
+                let group = entry.text().trim().to_string();
+                let group = if group.is_empty() { None } else { Some(group) };
+                {
+                    let mut sessions = this.sessions.borrow_mut();
+                    if let Some(existing) = sessions.iter_mut().find(|p| p.id == id) {
+                        existing.group = group;
+                    }
+                }
+                this.persist();
+                this.refresh();
+            });
+        }
+        dialog.present();
     }
 
     fn duplicate_session(self: &Rc<Self>, id: &str) {
@@ -955,7 +1060,12 @@ impl App {
 
     fn new_session_prefilled(self: &Rc<Self>, profile: SessionProfile) {
         let this = self.clone();
-        Editor::open(&self.window, profile, Box::new(move |p| this.upsert(p)));
+        Editor::open(
+            &self.window,
+            profile,
+            self.known_groups(),
+            Box::new(move |p| this.upsert(p)),
+        );
     }
 
     fn show_about(self: &Rc<Self>) {
@@ -993,6 +1103,7 @@ fn register_actions(app: &Rc<App>) {
                 "edit" => this.edit_session(&id),
                 "duplicate" => this.duplicate_session(&id),
                 "delete" => this.delete_session(&id),
+                "group" => this.assign_group(&id),
                 _ => {}
             }
         });
@@ -1002,6 +1113,7 @@ fn register_actions(app: &Rc<App>) {
     add(&group, "edit", app);
     add(&group, "duplicate", app);
     add(&group, "delete", app);
+    add(&group, "group", app);
 
     app.window.insert_action_group("sess", Some(&group));
 }
@@ -1053,6 +1165,58 @@ fn empty_placeholder() -> gtk::Widget {
     box_.upcast()
 }
 
+/// Группа сессий для списка (заголовок + сессии в порядке добавления).
+struct SessionGroup<'a> {
+    name: Option<String>,
+    sessions: Vec<&'a SessionProfile>,
+}
+
+/// Собирает видимые (с учётом фильтра) сессии по группам.
+///
+/// Порядок групп: сначала «Без группы», затем по алфавиту (без учёта регистра).
+/// Внутри группы сохраняется порядок добавления сессий.
+fn group_sessions<'a>(sessions: &'a [SessionProfile], filter: &str) -> Vec<SessionGroup<'a>> {
+    let filter = filter.trim().to_lowercase();
+    let mut groups: Vec<SessionGroup<'a>> = Vec::new();
+    for profile in sessions {
+        if !filter.is_empty() && !matches_filter(profile, &filter) {
+            continue;
+        }
+        let name = profile
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        match groups.iter_mut().find(|g| g.name.as_deref() == name) {
+            Some(group) => group.sessions.push(profile),
+            None => groups.push(SessionGroup {
+                name: name.map(str::to_string),
+                sessions: vec![profile],
+            }),
+        }
+    }
+    groups.sort_by(|a, b| match (&a.name, &b.name) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+    });
+    groups
+}
+
+/// Совпадение сессии с поисковым фильтром (имя, адрес, пользователь, группа).
+fn matches_filter(profile: &SessionProfile, filter_lower: &str) -> bool {
+    let hay = format!(
+        "{} {} {} {}",
+        profile.name,
+        profile.host,
+        profile.username.as_deref().unwrap_or(""),
+        profile.group.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    hay.contains(filter_lower)
+}
+
 /// Русская форма существительного после числительного: «1 сессия», «2 сессии», «5 сессий».
 fn sessions_count(n: usize) -> String {
     let word = match (n % 10, n % 100) {
@@ -1080,5 +1244,65 @@ mod tests {
         assert_eq!(sessions_count(22), "22 сессии");
         assert_eq!(sessions_count(25), "25 сессий");
         assert_eq!(sessions_count(111), "111 сессий");
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    fn profile(name: &str, host: &str, group: Option<&str>) -> SessionProfile {
+        let mut p = SessionProfile::new(name);
+        p.host = host.into();
+        p.group = group.map(str::to_string);
+        p
+    }
+
+    #[test]
+    fn groups_are_sorted_and_keep_order_inside() {
+        let sessions = vec![
+            profile("b1", "h1", Some("Рабочие")),
+            profile("none1", "h2", None),
+            profile("a1", "h3", Some("Домашние")),
+            profile("b2", "h4", Some("Рабочие")),
+            profile("none2", "h5", None),
+        ];
+        let groups = group_sessions(&sessions, "");
+        let names: Vec<Option<&str>> = groups.iter().map(|g| g.name.as_deref()).collect();
+        assert_eq!(names, vec![None, Some("Домашние"), Some("Рабочие")]);
+        assert_eq!(groups[0].sessions.len(), 2, "без группы — две сессии");
+        assert_eq!(groups[0].sessions[0].name, "none1");
+        assert_eq!(groups[0].sessions[1].name, "none2");
+        assert_eq!(groups[2].sessions[0].name, "b1");
+        assert_eq!(groups[2].sessions[1].name, "b2");
+    }
+
+    #[test]
+    fn empty_and_blank_group_counts_as_no_group() {
+        let sessions = vec![
+            profile("x", "h", Some("  ")),
+            profile("y", "h", None),
+            profile("z", "h", Some("Группа")),
+        ];
+        let groups = group_sessions(&sessions, "");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, None);
+        assert_eq!(groups[0].sessions.len(), 2);
+    }
+
+    #[test]
+    fn filter_matches_group_and_hides_empty_groups() {
+        let sessions = vec![
+            profile("alpha", "h1", Some("Рабочие")),
+            profile("beta", "h2", Some("Домашние")),
+        ];
+        let groups = group_sessions(&sessions, "раб");
+        assert_eq!(groups.len(), 1, "группа без совпадений не показывается");
+        assert_eq!(groups[0].name.as_deref(), Some("Рабочие"));
+        assert_eq!(groups[0].sessions.len(), 1);
+
+        let by_host = group_sessions(&sessions, "h2");
+        assert_eq!(by_host.len(), 1);
+        assert_eq!(by_host[0].sessions[0].name, "beta");
     }
 }
