@@ -175,6 +175,7 @@ fn layout(parent: i32, depth: i32, requested: &[String]) -> Option<Layout> {
 /// Интерфейс значка.
 struct Item {
     title: String,
+    commands: async_channel::Sender<Command>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -251,8 +252,11 @@ impl Item {
     }
 
     /// Левый клик по значку — показать окно приложения.
+    ///
+    /// Команда уходит в поток GTK тем же каналом, что и пункты меню:
+    /// прямые вызовы виджетов из потока D-Bus недопустимы.
     fn activate(&self, _x: i32, _y: i32) {
-        activate_app();
+        let _ = self.commands.try_send(Command::Show);
     }
 
     fn secondary_activate(&self, _x: i32, _y: i32) {}
@@ -415,28 +419,6 @@ impl Menu {
     ) -> zbus::Result<()>;
 }
 
-/// Просит работающий экземпляр показать окно.
-///
-/// Клик приходит из потока zbus, поэтому вызываем приложение через его
-/// D-Bus-интерфейс в отдельном потоке: блокирующий вызов внутри обработчика
-/// интерфейса привёл бы к взаимной блокировке.
-fn activate_app() {
-    std::thread::spawn(|| {
-        let Ok(conn) = zbus::blocking::Connection::session() else {
-            return;
-        };
-        let path = format!("/{}", crate::store::APP_ID.replace('.', "/"));
-        if let Ok(proxy) = zbus::blocking::Proxy::new(
-            &conn,
-            crate::store::APP_ID,
-            path.as_str(),
-            "org.gtk.Application",
-        ) {
-            let _: Result<(), _> = proxy.call("Activate", &());
-        }
-    });
-}
-
 /// Регистрирует значок в области уведомлений и его меню.
 ///
 /// `commands` — канал в поток GTK: нажатия в меню приходят туда командами
@@ -446,6 +428,7 @@ fn activate_app() {
 pub fn install(title: &str, commands: async_channel::Sender<Command>) -> Result<(), String> {
     let item = Item {
         title: title.to_string(),
+        commands: commands.clone(),
     };
     let menu = Menu { commands };
     let (tx, rx) = mpsc::channel();
@@ -614,6 +597,12 @@ mod tests {
             OwnedObjectPath::try_from(MENU_PATH).unwrap(),
             "значок должен ссылаться на объект меню"
         );
+
+        // Левый клик по значку — та же команда Show, что и пункт меню.
+        props
+            .call::<_, _, ()>("Activate", &(0i32, 0i32))
+            .expect("Activate");
+        assert_eq!(received.try_recv(), Ok(Command::Show));
 
         // --- Интерфейс меню --------------------------------------------------
         let menu = zbus::blocking::Proxy::new(&conn, service, MENU_PATH, MENU_INTERFACE)
