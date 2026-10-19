@@ -265,16 +265,48 @@ impl App {
         {
             let this = this.clone();
             window.connect_close_request(move |win| {
+                let running = this.running_connections();
+                let confirm = this.settings.borrow().confirm_quit_active;
+
                 // По умолчанию «Закрыть» прячет окно в трей; настоящий выход —
                 // через меню «Выход» или с выключенной настройкой.
-                if !this.quitting.get()
-                    && this.settings.borrow().close_to_tray
-                    && this.hide_to_tray()
-                {
-                    return glib::Propagation::Stop;
+                if !this.quitting.get() && this.settings.borrow().close_to_tray {
+                    if running > 0 && confirm {
+                        // Сворачивание не завершает сеансы, но предупредить
+                        // нужно: иначе окно исчезает, а подключения остаются
+                        // работать без ведома пользователя.
+                        let this = this.clone();
+                        let win = win.clone();
+                        widgets::confirm_dialog(
+                            Some(&win),
+                            "Есть активные подключения",
+                            &format!(
+                                "Активных подключений: {running}. Свернуть окно в трей, \
+                                 оставив их работать, или остановить?"
+                            ),
+                            &["Отмена", "Свернуть в трей", "Остановить и свернуть"],
+                            0,
+                            move |choice| match choice {
+                                1 => {
+                                    this.hide_to_tray();
+                                }
+                                2 => {
+                                    for c in this.connections.borrow().iter() {
+                                        c.stop();
+                                    }
+                                    this.hide_to_tray();
+                                }
+                                _ => {}
+                            },
+                        );
+                        return glib::Propagation::Stop;
+                    }
+                    if this.hide_to_tray() {
+                        return glib::Propagation::Stop;
+                    }
                 }
-                let running = this.running_connections();
-                if running == 0 || !this.settings.borrow().confirm_quit_active {
+
+                if running == 0 || !confirm {
                     return glib::Propagation::Proceed;
                 }
                 let this = this.clone();
@@ -1201,9 +1233,9 @@ impl App {
         ));
         let confirm_switch = widgets::switch(settings.confirm_quit_active);
         page.append(&widgets::row(
-            "Подтверждать выход",
+            "Подтверждать закрытие",
             &confirm_switch,
-            Some("Спрашивать при закрытии окна, если есть активные подключения."),
+            Some("Спрашивать при закрытии окна, в том числе при сворачивании в трей, если есть активные подключения."),
         ));
 
         // Обновление подсказки при изменении пути.

@@ -751,6 +751,7 @@ pub fn start_connection(
         let status_label = status_label.clone();
         let stop_btn = stop_btn.clone();
         let restart_btn = restart_btn.clone();
+        let window = window.clone();
         let on_exited = on_exited;
         let conn_id = conn_id.clone();
         glib::timeout_add_local(Duration::from_millis(120), move || {
@@ -794,6 +795,21 @@ pub fn start_connection(
                                     status_label.set_text(&text);
                                     stop_btn.set_visible(false);
                                     restart_btn.set_visible(true);
+                                    // Журнал мог быть спрятан («Оставить в
+                                    // фоне»). При ошибке показываем его
+                                    // снова, при штатном завершении — убираем
+                                    // скрытое окно и запись о подключении.
+                                    if !window.is_visible() {
+                                        let failed = !matches!(
+                                            (code, signal),
+                                            (Some(0), _) | (None, Some(libc::SIGTERM))
+                                        );
+                                        if failed {
+                                            window.present();
+                                        } else {
+                                            window.destroy();
+                                        }
+                                    }
                                 } else {
                                     // Остановку по нашему SIGTERM ошибкой не считаем.
                                     let failure = match (code, signal) {
@@ -861,7 +877,7 @@ pub fn start_connection(
             }
             let child = child.clone();
             let win = win.clone();
-            let win_destroy = win.clone();
+            let win_hide = win.clone();
             widgets::confirm_dialog(
                 Some(&win),
                 "Подключение активно",
@@ -871,9 +887,16 @@ pub fn start_connection(
                 move |choice| match choice {
                     2 => {
                         request_stop(&child);
-                        win_destroy.destroy();
+                        win_hide.destroy();
                     }
-                    1 => win_destroy.destroy(),
+                    1 => {
+                        // Не уничтожаем окно: подключение продолжает
+                        // работать, и запись о нём должна остаться в списке
+                        // (бейдж, «Остановить подключение», повторное
+                        // открытие журнала). Уничтожение вызвало бы
+                        // on_closed и потеряло подключение из виду.
+                        win_hide.set_visible(false);
+                    }
                     _ => {}
                 },
             );
