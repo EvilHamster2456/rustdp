@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -506,6 +507,7 @@ pub fn start_connection(
     password: Option<String>,
     settings: &Settings,
     warnings: &[String],
+    show_log: bool,
     events: ConnectionEvents,
 ) -> Result<SpawnedConnection, String> {
     let ConnectionEvents {
@@ -513,6 +515,8 @@ pub fn start_connection(
         on_closed,
         on_restarted,
     } = events;
+    let on_exited: Rc<dyn Fn(&str)> = Rc::new(on_exited);
+    let on_closed: Rc<dyn Fn(&str)> = Rc::new(on_closed);
     let binary = resolve_freerdp(settings)
         .ok_or_else(|| "Не найден клиент FreeRDP. Укажите путь к нему в настройках.".to_string())?;
 
@@ -722,6 +726,24 @@ pub fn start_connection(
         });
     }
 
+    // Режим без окна журнала: скрытое окно не показываем, по завершении
+    // процесса сообщаем об ошибке диалогом и снимаем запись о подключении.
+    let headless_finish = {
+        let on_closed = Rc::clone(&on_closed);
+        let window_weak = window.downgrade();
+        let finish_conn_id = conn_id.clone();
+        move |failure: Option<String>| {
+            if let Some(text) = failure {
+                let parent = window_weak.upgrade().and_then(|w| w.transient_for());
+                widgets::error_dialog(parent.as_ref(), "Подключение завершилось с ошибкой", &text);
+            }
+            on_closed(&finish_conn_id);
+            if let Some(window) = window_weak.upgrade() {
+                window.destroy();
+            }
+        }
+    };
+
     // --- Обработка событий в GUI ----------------------------------------------
     {
         let buffer = buffer.clone();
@@ -767,10 +789,20 @@ pub fn start_connection(
                                     (None, Some(s)) => format!("Завершено по сигналу {s}"),
                                     (None, None) => "Завершено".to_string(),
                                 };
-                                append_log(&buffer, &format!("\n== {text} =="), Some(&ok_tag));
-                                status_label.set_text(&text);
-                                stop_btn.set_visible(false);
-                                restart_btn.set_visible(true);
+                                if show_log {
+                                    append_log(&buffer, &format!("\n== {text} =="), Some(&ok_tag));
+                                    status_label.set_text(&text);
+                                    stop_btn.set_visible(false);
+                                    restart_btn.set_visible(true);
+                                } else {
+                                    // Остановку по нашему SIGTERM ошибкой не считаем.
+                                    let failure = match (code, signal) {
+                                        (Some(0), _) => None,
+                                        (None, Some(s)) if s == libc::SIGTERM => None,
+                                        _ => Some(text.clone()),
+                                    };
+                                    headless_finish(failure);
+                                }
                                 on_exited(&conn_id);
                             }
                         }
@@ -849,14 +881,16 @@ pub fn start_connection(
         });
     }
     {
-        let on_closed = on_closed;
+        let on_closed = Rc::clone(&on_closed);
         let conn_id = conn_id.clone();
         // GTK 4 не испускает ::destroy при gtk_window_destroy(), поэтому о
         // закрытии окна сообщает ::unrealize (окно журнала всегда показывается).
         window.connect_unrealize(move |_| on_closed(&conn_id));
     }
 
-    window.present();
+    if show_log {
+        window.present();
+    }
     Ok(SpawnedConnection {
         id: conn_id,
         profile_id: profile.id.clone(),

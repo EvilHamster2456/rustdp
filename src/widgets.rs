@@ -17,6 +17,12 @@ pub const APP_CSS: &str = r#"
     font-weight: 700;
     opacity: 0.75;
 }
+.group-header-button {
+    padding: 0;
+    min-height: 0;
+    background: none;
+    box-shadow: none;
+}
 .group-header {
     font-weight: 700;
     opacity: 0.65;

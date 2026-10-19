@@ -7,6 +7,7 @@ mod connect;
 mod editor;
 mod model;
 mod store;
+mod tray;
 mod widgets;
 
 use std::cell::RefCell;

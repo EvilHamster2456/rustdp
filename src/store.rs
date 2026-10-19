@@ -225,6 +225,10 @@ pub struct Settings {
     pub hide_cmdline: bool,
     /// Спрашивать подтверждение при выходе с активными подключениями.
     pub confirm_quit_active: bool,
+    /// Свёрнутые группы в списке сессий (пустая строка — «Без группы»).
+    pub collapsed_groups: Vec<String>,
+    /// Открывать окно журнала при подключении.
+    pub show_log: bool,
 }
 
 impl Default for Settings {
@@ -233,6 +237,8 @@ impl Default for Settings {
             freerdp_binary: String::new(),
             hide_cmdline: true,
             confirm_quit_active: true,
+            collapsed_groups: Vec::new(),
+            show_log: true,
         }
     }
 }
@@ -502,6 +508,35 @@ mod tests {
         assert!(loaded[0].has_group());
         assert_eq!(loaded[0].remote_app.program.as_deref(), Some("||notepad"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_roundtrip_with_groups_and_log_flag() {
+        let dir = tmp_dir("settings");
+        let path = dir.join("settings.toml");
+        // save_settings пишет по фиксированному пути, поэтому проверяем
+        // сериализацию и разбор напрямую.
+        let settings = Settings {
+            hide_cmdline: false,
+            show_log: false,
+            collapsed_groups: vec!["Рабочие".into(), String::new()],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&settings).unwrap();
+        let parsed: Settings = toml::from_str(&text).unwrap();
+        assert!(!parsed.show_log);
+        assert!(!parsed.hide_cmdline);
+        assert_eq!(
+            parsed.collapsed_groups,
+            vec!["Рабочие".to_string(), String::new()]
+        );
+
+        // Старый файл без новых полей читается с разумными значениями по умолчанию.
+        let old: Settings = toml::from_str("freerdp_binary = \"\"").unwrap();
+        assert!(old.show_log, "журнал включён по умолчанию");
+        assert!(old.collapsed_groups.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = path;
     }
 
     #[test]

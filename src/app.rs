@@ -38,6 +38,10 @@ pub struct App {
     settings: RefCell<store::Settings>,
     /// Ошибка загрузки сессий (показывается после открытия окна).
     load_error: RefCell<Option<String>>,
+    /// Свёрнутые группы (пустая строка — «Без группы»).
+    collapsed: RefCell<std::collections::BTreeSet<String>>,
+    /// Зарегистрирован ли значок в области уведомлений.
+    tray_installed: std::cell::Cell<bool>,
 }
 
 impl App {
@@ -88,6 +92,13 @@ impl App {
         let about_item = gio::MenuItem::new(Some("О приложении"), None);
         about_item.set_action_and_target_value(Some("app.about"), None);
         menu.append_item(&about_item);
+        let tray_btn = gtk::Button::builder()
+            // Отдельная иконка: не путать с системной кнопкой «свернуть окно».
+            .icon_name("go-bottom-symbolic")
+            .tooltip_text("Свернуть в трей")
+            .build();
+        header.pack_end(&tray_btn);
+
         let menu_btn = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Меню приложения")
@@ -161,6 +172,8 @@ impl App {
             Err(e) => (Vec::new(), Some(e)),
         };
         let settings = store::load_settings();
+        let collapsed: std::collections::BTreeSet<String> =
+            settings.collapsed_groups.iter().cloned().collect();
 
         let this = Rc::new(App {
             window: window.clone(),
@@ -172,10 +185,18 @@ impl App {
             filter: RefCell::new(String::new()),
             settings: RefCell::new(settings),
             load_error: RefCell::new(load_error),
+            collapsed: RefCell::new(collapsed),
+            tray_installed: std::cell::Cell::new(false),
         });
 
         register_actions(&this);
         register_menu_actions(&this, app);
+
+        // Свернуть окно в трей.
+        {
+            let this = this.clone();
+            tray_btn.connect_clicked(move |_| this.minimize_to_tray());
+        }
 
         // Новая сессия.
         {
@@ -318,11 +339,17 @@ impl App {
             let connections = self.connections.borrow();
             // Заголовки групп показываем только если группы вообще используются.
             let show_headers = sessions.iter().any(SessionProfile::has_group);
-            for group in group_sessions(&sessions, &filter) {
+            for group in group_sessions(&sessions, &filter, &self.collapsed.borrow()) {
                 if show_headers {
-                    self.list
-                        .append(&self.build_group_header(group.name.as_deref()));
+                    self.list.append(&self.build_group_header(
+                        group.name.as_deref(),
+                        group.sessions.len(),
+                        group.collapsed,
+                    ));
                     row_ids.push(None);
+                }
+                if group.collapsed {
+                    continue;
                 }
                 for profile in group.sessions {
                     let active = connections
@@ -351,21 +378,82 @@ impl App {
     }
 
     /// Заголовок группы в списке.
-    fn build_group_header(&self, name: Option<&str>) -> gtk::ListBoxRow {
+    fn build_group_header(
+        self: &Rc<Self>,
+        name: Option<&str>,
+        count: usize,
+        collapsed: bool,
+    ) -> gtk::ListBoxRow {
+        let arrow = gtk::Image::builder()
+            .icon_name(if collapsed {
+                "pan-end-symbolic"
+            } else {
+                "pan-down-symbolic"
+            })
+            .pixel_size(12)
+            .build();
+        let mut text = name.unwrap_or("Без группы").to_string();
+        if collapsed {
+            // Показываем, сколько сессий скрыто.
+            text.push_str(&format!(" · {count}"));
+        }
         let label = gtk::Label::builder()
-            .label(name.unwrap_or("Без группы"))
+            .label(text)
             .halign(gtk::Align::Start)
             .xalign(0.0)
             .css_classes(["group-header"])
-            .margin_start(14)
-            .margin_top(10)
-            .margin_bottom(2)
             .build();
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        content.append(&arrow);
+        content.append(&label);
+
+        let button = gtk::Button::builder()
+            .child(&content)
+            .halign(gtk::Align::Start)
+            .margin_start(8)
+            .margin_top(6)
+            .css_classes(["flat", "group-header-button"])
+            .tooltip_text(if collapsed {
+                "Развернуть группу"
+            } else {
+                "Свернуть группу"
+            })
+            .build();
+        {
+            // Кнопка держит только слабую ссылку на приложение: сильная
+            // образовала бы цикл с окном, которое живёт весь сеанс всё равно.
+            let this = self.clone();
+            let key = name.unwrap_or_default().to_string();
+            button.connect_clicked(move |_| this.toggle_group(&key));
+        }
+
         gtk::ListBoxRow::builder()
-            .child(&label)
+            .child(&button)
             .selectable(false)
             .activatable(false)
             .build()
+    }
+
+    /// Сворачивает или разворачивает группу и запоминает состояние.
+    fn toggle_group(self: &Rc<Self>, key: &str) {
+        {
+            let mut collapsed = self.collapsed.borrow_mut();
+            if !collapsed.remove(key) {
+                collapsed.insert(key.to_string());
+            }
+        }
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.collapsed_groups = self.collapsed.borrow().iter().cloned().collect();
+        }
+        let snapshot = self.settings.borrow().clone();
+        if let Err(error) = store::save_settings(&snapshot) {
+            eprintln!("rustdp: не удалось сохранить настройки: {error}");
+        }
+        self.refresh();
     }
 
     /// Строка списка для одного профиля.
@@ -429,6 +517,9 @@ impl App {
         add("Редактировать", "sess.edit", &profile.id);
         add("Дублировать", "sess.duplicate", &profile.id);
         add("Группа…", "sess.group", &profile.id);
+        if active {
+            add("Остановить подключение", "sess.stop", &profile.id);
+        }
         let danger = gio::Menu::new();
         let del = gio::MenuItem::new(Some("Удалить"), None);
         del.set_action_and_target_value(
@@ -560,6 +651,38 @@ impl App {
                 self.known_groups(),
                 Box::new(move |p| this.upsert(p)),
             );
+        }
+    }
+
+    /// Скрывает окно, оставляя значок в области уведомлений.
+    ///
+    /// Если области уведомлений нет, окно не скрываем: иначе его было бы
+    /// не вернуть (кроме повторного запуска приложения).
+    fn minimize_to_tray(self: &Rc<Self>) {
+        if !self.tray_installed.get() {
+            match crate::tray::install("RustDP") {
+                Ok(()) => self.tray_installed.set(true),
+                Err(error) => {
+                    widgets::error_dialog(
+                        Some(&self.window),
+                        "Область уведомлений недоступна",
+                        &format!("{error}\n\nОкно не будет скрыто."),
+                    );
+                    return;
+                }
+            }
+        }
+        self.window.set_visible(false);
+    }
+
+    /// Мягко останавливает активное подключение сессии.
+    fn stop_connection(self: &Rc<Self>, id: &str) {
+        let connections = self.connections.borrow();
+        if let Some(conn) = connections
+            .iter()
+            .find(|c| c.profile_id == id && c.is_running())
+        {
+            conn.stop();
         }
     }
 
@@ -844,6 +967,7 @@ impl App {
             password,
             &settings,
             &warnings,
+            settings.show_log,
             events,
         ) {
             Ok(conn) => {
@@ -902,6 +1026,12 @@ impl App {
             &hide_switch,
             Some("Передавать аргументы (включая пароль) через переменную окружения, чтобы их не было видно в списке процессов. Отключайте только для отладки."),
         ));
+        let log_switch = widgets::switch(settings.show_log);
+        page.append(&widgets::row(
+            "Окно журнала",
+            &log_switch,
+            Some("Показывать окно с выводом клиента при подключении. Если выключено, окно не открывается, а ошибки подключения показываются диалогом. Остановить подключение можно из меню строки."),
+        ));
         let confirm_switch = widgets::switch(settings.confirm_quit_active);
         page.append(&widgets::row(
             "Подтверждать выход",
@@ -947,11 +1077,13 @@ impl App {
             let this = self.clone();
             let binary_entry = binary_entry.clone();
             let hide_switch = hide_switch.clone();
+            let log_switch = log_switch.clone();
             let confirm_switch = confirm_switch.clone();
             dialog.on_ok(move || {
                 let mut settings = this.settings.borrow_mut();
                 settings.freerdp_binary = binary_entry.text().trim().to_string();
                 settings.hide_cmdline = hide_switch.is_active();
+                settings.show_log = log_switch.is_active();
                 settings.confirm_quit_active = confirm_switch.is_active();
                 let snapshot = settings.clone();
                 drop(settings);
@@ -1104,6 +1236,7 @@ fn register_actions(app: &Rc<App>) {
                 "duplicate" => this.duplicate_session(&id),
                 "delete" => this.delete_session(&id),
                 "group" => this.assign_group(&id),
+                "stop" => this.stop_connection(&id),
                 _ => {}
             }
         });
@@ -1114,6 +1247,7 @@ fn register_actions(app: &Rc<App>) {
     add(&group, "duplicate", app);
     add(&group, "delete", app);
     add(&group, "group", app);
+    add(&group, "stop", app);
 
     app.window.insert_action_group("sess", Some(&group));
 }
@@ -1169,14 +1303,22 @@ fn empty_placeholder() -> gtk::Widget {
 struct SessionGroup<'a> {
     name: Option<String>,
     sessions: Vec<&'a SessionProfile>,
+    /// Группа свёрнута (сессии не показываются).
+    collapsed: bool,
 }
 
 /// Собирает видимые (с учётом фильтра) сессии по группам.
 ///
 /// Порядок групп: сначала «Без группы», затем по алфавиту (без учёта регистра).
 /// Внутри группы сохраняется порядок добавления сессий.
-fn group_sessions<'a>(sessions: &'a [SessionProfile], filter: &str) -> Vec<SessionGroup<'a>> {
+fn group_sessions<'a>(
+    sessions: &'a [SessionProfile],
+    filter: &str,
+    collapsed: &std::collections::BTreeSet<String>,
+) -> Vec<SessionGroup<'a>> {
     let filter = filter.trim().to_lowercase();
+    // При активном поиске группы разворачиваем, иначе совпадения были бы скрыты.
+    let respect_collapse = filter.is_empty();
     let mut groups: Vec<SessionGroup<'a>> = Vec::new();
     for profile in sessions {
         if !filter.is_empty() && !matches_filter(profile, &filter) {
@@ -1189,10 +1331,14 @@ fn group_sessions<'a>(sessions: &'a [SessionProfile], filter: &str) -> Vec<Sessi
             .filter(|g| !g.is_empty());
         match groups.iter_mut().find(|g| g.name.as_deref() == name) {
             Some(group) => group.sessions.push(profile),
-            None => groups.push(SessionGroup {
-                name: name.map(str::to_string),
-                sessions: vec![profile],
-            }),
+            None => {
+                let key = name.unwrap_or_default();
+                groups.push(SessionGroup {
+                    name: name.map(str::to_string),
+                    sessions: vec![profile],
+                    collapsed: respect_collapse && collapsed.contains(key),
+                })
+            }
         }
     }
     groups.sort_by(|a, b| match (&a.name, &b.name) {
@@ -1267,7 +1413,7 @@ mod grouping_tests {
             profile("b2", "h4", Some("Рабочие")),
             profile("none2", "h5", None),
         ];
-        let groups = group_sessions(&sessions, "");
+        let groups = group_sessions(&sessions, "", &Default::default());
         let names: Vec<Option<&str>> = groups.iter().map(|g| g.name.as_deref()).collect();
         assert_eq!(names, vec![None, Some("Домашние"), Some("Рабочие")]);
         assert_eq!(groups[0].sessions.len(), 2, "без группы — две сессии");
@@ -1284,10 +1430,59 @@ mod grouping_tests {
             profile("y", "h", None),
             profile("z", "h", Some("Группа")),
         ];
-        let groups = group_sessions(&sessions, "");
+        let groups = group_sessions(&sessions, "", &Default::default());
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, None);
         assert_eq!(groups[0].sessions.len(), 2);
+    }
+
+    #[test]
+    fn collapsed_group_hides_sessions_but_filter_expands() {
+        let sessions = vec![
+            profile("a", "h1", Some("Рабочие")),
+            profile("b", "h2", Some("Рабочие")),
+            profile("c", "h3", Some("Домашние")),
+        ];
+        let mut collapsed = std::collections::BTreeSet::new();
+        collapsed.insert("Рабочие".to_string());
+
+        let groups = group_sessions(&sessions, "", &collapsed);
+        let rabochie = groups
+            .iter()
+            .find(|g| g.name.as_deref() == Some("Рабочие"))
+            .unwrap();
+        assert!(rabochie.collapsed);
+        assert_eq!(
+            rabochie.sessions.len(),
+            2,
+            "сессии остаются в группе, их просто не показывают"
+        );
+        assert!(
+            !groups
+                .iter()
+                .find(|g| g.name.as_deref() == Some("Домашние"))
+                .unwrap()
+                .collapsed
+        );
+
+        // Активный поиск разворачивает группы, иначе совпадения были бы скрыты.
+        let filtered = group_sessions(&sessions, "рабо", &collapsed);
+        assert!(
+            !filtered
+                .iter()
+                .find(|g| g.name.as_deref() == Some("Рабочие"))
+                .unwrap()
+                .collapsed
+        );
+    }
+
+    #[test]
+    fn empty_group_key_controls_no_group_header() {
+        let sessions = vec![profile("x", "h", None)];
+        let mut collapsed = std::collections::BTreeSet::new();
+        collapsed.insert(String::new());
+        let groups = group_sessions(&sessions, "", &collapsed);
+        assert!(groups[0].collapsed, "«Без группы» — пустой ключ");
     }
 
     #[test]
@@ -1296,12 +1491,12 @@ mod grouping_tests {
             profile("alpha", "h1", Some("Рабочие")),
             profile("beta", "h2", Some("Домашние")),
         ];
-        let groups = group_sessions(&sessions, "раб");
+        let groups = group_sessions(&sessions, "раб", &Default::default());
         assert_eq!(groups.len(), 1, "группа без совпадений не показывается");
         assert_eq!(groups[0].name.as_deref(), Some("Рабочие"));
         assert_eq!(groups[0].sessions.len(), 1);
 
-        let by_host = group_sessions(&sessions, "h2");
+        let by_host = group_sessions(&sessions, "h2", &Default::default());
         assert_eq!(by_host.len(), 1);
         assert_eq!(by_host[0].sessions[0].name, "beta");
     }
