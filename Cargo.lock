@@ -1178,6 +1178,7 @@ dependencies = [
 name = "rustdp"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "async-io",
  "dirs",
  "gtk4",

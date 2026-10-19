@@ -107,6 +107,9 @@ impl App {
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Поиск…")
             .width_request(200)
+            // Не растягиваемся на всю высоту заголовка: в темах с высоким
+            // headerbar поле поиска иначе выше остальных полей ввода.
+            .valign(gtk::Align::Center)
             .build();
         header.pack_end(&search);
 
@@ -270,12 +273,7 @@ impl App {
                 {
                     return glib::Propagation::Stop;
                 }
-                let running = this
-                    .connections
-                    .borrow()
-                    .iter()
-                    .filter(|c| c.is_running())
-                    .count();
+                let running = this.running_connections();
                 if running == 0 || !this.settings.borrow().confirm_quit_active {
                     return glib::Propagation::Proceed;
                 }
@@ -779,8 +777,19 @@ impl App {
     /// скрывать нельзя, иначе его было бы не вернуть.
     fn hide_to_tray(self: &Rc<Self>) -> bool {
         if !self.tray_installed.get() {
-            match crate::tray::install("RustDP") {
-                Ok(()) => self.tray_installed.set(true),
+            let (commands, received) = async_channel::unbounded();
+            match crate::tray::install("RustDP", commands) {
+                Ok(()) => {
+                    self.tray_installed.set(true);
+                    // Нажатия в меню значка приходят из потока D-Bus; канал
+                    // переправляет их в основной поток GTK.
+                    let this = self.clone();
+                    glib::spawn_future_local(async move {
+                        while let Ok(command) = received.recv().await {
+                            this.run_tray_command(command);
+                        }
+                    });
+                }
                 Err(error) => {
                     eprintln!("rustdp: значок в области уведомлений недоступен: {error}");
                     return false;
@@ -789,6 +798,42 @@ impl App {
         }
         self.window.set_visible(false);
         true
+    }
+
+    /// Выполняет команду из контекстного меню значка.
+    fn run_tray_command(self: &Rc<Self>, command: crate::tray::Command) {
+        match command {
+            crate::tray::Command::Show => self.present(),
+            crate::tray::Command::NewSession => {
+                self.present();
+                self.new_session();
+            }
+            crate::tray::Command::Settings => {
+                self.present();
+                self.show_settings();
+            }
+            crate::tray::Command::Quit => self.quit(),
+        }
+    }
+
+    /// Настоящий выход: закрытие окна не должно свернуть его в трей.
+    fn quit(self: &Rc<Self>) {
+        self.quitting.set(true);
+        // Если придётся спрашивать про активные подключения, окно должно быть
+        // видно: из трея диалог иначе появился бы без видимого родителя.
+        if self.running_connections() > 0 && self.settings.borrow().confirm_quit_active {
+            self.present();
+        }
+        self.window.close();
+    }
+
+    /// Сколько подключений сейчас работает.
+    fn running_connections(&self) -> usize {
+        self.connections
+            .borrow()
+            .iter()
+            .filter(|c| c.is_running())
+            .count()
     }
 
     /// Мягко останавливает активное подключение сессии.
@@ -1380,11 +1425,7 @@ fn register_menu_actions(app: &Rc<App>, application: &gtk::Application) {
     let quit = gio::SimpleAction::new("quit", None);
     {
         let this = app.clone();
-        quit.connect_activate(move |_, _| {
-            // Настоящий выход: закрытие окна не должно свернуть его в трей.
-            this.quitting.set(true);
-            this.window.close();
-        });
+        quit.connect_activate(move |_, _| this.quit());
     }
     application.add_action(&quit);
     let import = gio::SimpleAction::new("import", None);
