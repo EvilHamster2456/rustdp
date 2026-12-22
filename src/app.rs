@@ -46,6 +46,19 @@ pub struct App {
     quitting: std::cell::Cell<bool>,
 }
 
+/// Состояние значка в области уведомлений.
+///
+/// `Failed` запоминается до конца работы: повторные попытки регистрации
+/// только подвешивали бы закрытие окна (а `Pending` не даёт запустить
+/// вторую попытку, пока первая не завершилась).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayState {
+    Idle,
+    Pending,
+    Installed,
+    Failed,
+}
+
 impl App {
     /// Создаёт главное окно. Возвращает управление после `present()`.
     pub fn new(app: &gtk::Application) -> Rc<App> {
@@ -287,16 +300,22 @@ impl App {
                             &["Отмена", "Свернуть в трей", "Остановить и свернуть"],
                             0,
                             move |choice| match choice {
-                                1 => {
-                                    this.hide_to_tray();
-                                }
-                                2 => {
-                                    for c in this.connections.borrow().iter() {
-                                        c.stop();
+                                1 | 2 => {
+                                    // Диалог мог открыться из меню «Выход»:
+                                    // отмена или сворачивание отменяют и сам
+                                    // выход, иначе следующий «Закрыть» ушёл бы
+                                    // в настоящий выход без предупреждения.
+                                    this.quitting.set(false);
+                                    if choice == 2 {
+                                        for c in this.connections.borrow().iter() {
+                                            c.stop();
+                                        }
                                     }
                                     this.hide_to_tray();
                                 }
-                                _ => {}
+                                _ => {
+                                    this.quitting.set(false);
+                                }
                             },
                         );
                         return glib::Propagation::Stop;
@@ -803,34 +822,7 @@ impl App {
         }
     }
 
-    /// Прячет окно в область уведомлений.
-    ///
-    /// Возвращает `false`, если значок поставить не удалось: тогда окно
-    /// скрывать нельзя, иначе его было бы не вернуть.
-    fn hide_to_tray(self: &Rc<Self>) -> bool {
-        if !self.tray_installed.get() {
-            let (commands, received) = async_channel::unbounded();
-            match crate::tray::install("RustDP", commands) {
-                Ok(()) => {
-                    self.tray_installed.set(true);
-                    // Нажатия в меню значка приходят из потока D-Bus; канал
-                    // переправляет их в основной поток GTK.
-                    let this = self.clone();
-                    glib::spawn_future_local(async move {
-                        while let Ok(command) = received.recv().await {
-                            this.run_tray_command(command);
-                        }
-                    });
-                }
-                Err(error) => {
-                    eprintln!("rustdp: значок в области уведомлений недоступен: {error}");
-                    return false;
-                }
-            }
-        }
-        self.window.set_visible(false);
-        true
-    }
+    /// Прячет окно в область уведомлений.\n    ///\n    /// Возвращает `false`, если значок уже пытались поставить и не удалось\n    /// (или попытка ещё в пути): тогда окно скрывать нельзя, иначе его было\n    /// бы не вернуть. Первая попытка регистрируется асинхронно — синхронное\n    /// ожидание ответа D-Bus подвесило бы интерфейс до 5 секунд.\n    PLACEHOLDER
 
     /// Выполняет команду из контекстного меню значка.
     fn run_tray_command(self: &Rc<Self>, command: crate::tray::Command) {
@@ -853,8 +845,10 @@ impl App {
         self.quitting.set(true);
         // Если придётся спрашивать про активные подключения, окно должно быть
         // видно: из трея диалог иначе появился бы без видимого родителя.
-        if self.running_connections() > 0 && self.settings.borrow().confirm_quit_active {
-            self.present();
+        let needs_dialog =
+            self.running_connections() > 0 && self.settings.borrow().confirm_quit_active;
+        if needs_dialog && !self.window.is_visible() {
+            self.window.present();
         }
         self.window.close();
     }
@@ -1044,6 +1038,23 @@ impl App {
             None => match store::stored_password(&profile) {
                 Some(pw) => self.start(profile, Some(pw)),
                 None => {
+                    // Если пароль должен лежать в хранилище ключей, а само
+                    // хранилище недоступно, показывать диалог бессмысленно:
+                    // подключиться без пароля можно, но пользователь увидит
+                    // запрос вместо внятной ошибки.
+                    if profile.password_storage == PasswordStorage::SystemKeyring
+                        && !store::keyring_available()
+                    {
+                        widgets::error_dialog(
+                            Some(&self.window),
+                            "Хранилище ключей недоступно",
+                            "В профиле выбрано хранение пароля в системном \
+                             хранилище ключей, но оно сейчас недоступно.\n\n\
+                             Проверьте, запущен ли агент ключей (seahorse, gnome-keyring, kdewallet), \
+                             или выберите другой способ хранения пароля в редакторе сессии.",
+                        );
+                        return;
+                    }
                     let this = self.clone();
                     let allow_remember = rememberable
                         && profile.password_storage != PasswordStorage::DoNotSave
