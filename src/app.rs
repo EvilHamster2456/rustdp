@@ -40,10 +40,36 @@ pub struct App {
     load_error: RefCell<Option<String>>,
     /// Свёрнутые группы (пустая строка — «Без группы»).
     collapsed: RefCell<std::collections::BTreeSet<String>>,
-    /// Зарегистрирован ли значок в области уведомлений.
-    tray_installed: std::cell::Cell<bool>,
+    /// Состояние значка в области уведомлений.
+    tray_state: std::cell::Cell<TrayState>,
     /// Идёт настоящий выход (а не сворачивание в трей).
     quitting: std::cell::Cell<bool>,
+}
+
+/// Состояние значка в области уведомлений.
+///
+/// `Failed` запоминается до конца работы: повторные попытки регистрации
+/// только подвешивали бы закрытие окна (а `Pending` не даёт запустить
+/// вторую попытку, пока первая не завершилась).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayState {
+    Idle,
+    Pending,
+    Installed,
+    Failed,
+}
+
+/// Асинхронно ждёт результат из `std::sync::mpsc`, не блокируя поток GTK:
+/// канал опрашивается таймером (минимум 1 мс, интервал округляется вверх).
+async fn wait_recv<T>(rx: std::sync::mpsc::Receiver<T>) -> Result<T, ()> {
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        glib::timeout_future_milliseconds(50).await;
+    }
 }
 
 impl App {
@@ -187,7 +213,7 @@ impl App {
             settings: RefCell::new(settings),
             load_error: RefCell::new(load_error),
             collapsed: RefCell::new(collapsed),
-            tray_installed: std::cell::Cell::new(false),
+            tray_state: std::cell::Cell::new(TrayState::Idle),
             quitting: std::cell::Cell::new(false),
         });
 
@@ -287,16 +313,22 @@ impl App {
                             &["Отмена", "Свернуть в трей", "Остановить и свернуть"],
                             0,
                             move |choice| match choice {
-                                1 => {
-                                    this.hide_to_tray();
-                                }
-                                2 => {
-                                    for c in this.connections.borrow().iter() {
-                                        c.stop();
+                                1 | 2 => {
+                                    // Диалог мог открыться из меню «Выход»:
+                                    // отмена или сворачивание отменяют и сам
+                                    // выход, иначе следующий «Закрыть» ушёл бы
+                                    // в настоящий выход без предупреждения.
+                                    this.quitting.set(false);
+                                    if choice == 2 {
+                                        for c in this.connections.borrow().iter() {
+                                            c.stop();
+                                        }
                                     }
                                     this.hide_to_tray();
                                 }
-                                _ => {}
+                                _ => {
+                                    this.quitting.set(false);
+                                }
                             },
                         );
                         return glib::Propagation::Stop;
@@ -805,28 +837,68 @@ impl App {
 
     /// Прячет окно в область уведомлений.
     ///
-    /// Возвращает `false`, если значок поставить не удалось: тогда окно
-    /// скрывать нельзя, иначе его было бы не вернуть.
+    /// Возвращает `false`, если значок уже пытались поставить и не удалось
+    /// (или попытка ещё в пути): тогда окно скрывать нельзя, иначе его было
+    /// бы не вернуть. Первая попытка регистрируется асинхронно — синхронное
+    /// ожидание ответа D-Bus подвесило бы интерфейс до 5 секунд.
     fn hide_to_tray(self: &Rc<Self>) -> bool {
-        if !self.tray_installed.get() {
-            let (commands, received) = async_channel::unbounded();
-            match crate::tray::install("RustDP", commands) {
-                Ok(()) => {
-                    self.tray_installed.set(true);
-                    // Нажатия в меню значка приходят из потока D-Bus; канал
-                    // переправляет их в основной поток GTK.
-                    let this = self.clone();
-                    glib::spawn_future_local(async move {
-                        while let Ok(command) = received.recv().await {
-                            this.run_tray_command(command);
+        match self.tray_state.get() {
+            TrayState::Installed => {}
+            TrayState::Idle => {
+                // Значок ставим один раз; нажатия в меню приходят из потока
+                // D-Bus, канал переправляет их в основной поток GTK.
+                let (commands, received) = async_channel::unbounded();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("rustdp-tray-install".into())
+                    .spawn(move || {
+                        let _ = tx.send(crate::tray::install("RustDP", commands));
+                    })
+                    .expect("поток установки значка");
+                self.tray_state.set(TrayState::Pending);
+                // Ответ watcher'а ждём не блокируя: синхронное ожидание
+                // подвесило бы интерфейс до 5 секунд. Окно прячем только
+                // когда значок действительно появился; пока попытка в пути
+                // или провалилась, закрытие отклоняется (см. close_request).
+                let this = self.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let result = wait_recv(rx).await;
+                    match result {
+                        Ok(Ok(())) => {
+                            this.tray_state.set(TrayState::Installed);
+                            // Нажатия из меню значка обрабатываем в GTK-потоке.
+                            let receiver = received;
+                            let app = this.clone();
+                            glib::spawn_future_local(async move {
+                                while let Ok(command) = receiver.recv().await {
+                                    app.run_tray_command(command);
+                                }
+                            });
+                            // Пользователь мог передумать, пока шла регистрация.
+                            if !this.quitting.get() && this.window.is_visible() {
+                                this.window.set_visible(false);
+                            }
                         }
-                    });
-                }
-                Err(error) => {
-                    eprintln!("rustdp: значок в области уведомлений недоступен: {error}");
-                    return false;
-                }
+                        Ok(Err(error)) => {
+                            eprintln!(
+                                "rustdp: значок в области уведомлений недоступен: {error}"
+                            );
+                            this.tray_state.set(TrayState::Failed);
+                        }
+                        Err(_) => {
+                            // Поток умер, не сообщив результат.
+                            eprintln!("rustdp: поток установки значка завершился");
+                            this.tray_state.set(TrayState::Failed);
+                        }
+                    }
+                });
+                // Окно пока не прячем: если регистрация не удастся, его
+                // придётся показать обратно — лучше подождать ответ D-Bus.
+                return false;
             }
+            // Попытка в пути или провал: окно не скрываем, иначе его
+            // не вернуть.
+            TrayState::Pending | TrayState::Failed => return false,
         }
         self.window.set_visible(false);
         true
@@ -853,8 +925,10 @@ impl App {
         self.quitting.set(true);
         // Если придётся спрашивать про активные подключения, окно должно быть
         // видно: из трея диалог иначе появился бы без видимого родителя.
-        if self.running_connections() > 0 && self.settings.borrow().confirm_quit_active {
-            self.present();
+        let needs_dialog =
+            self.running_connections() > 0 && self.settings.borrow().confirm_quit_active;
+        if needs_dialog && !self.window.is_visible() {
+            self.window.present();
         }
         self.window.close();
     }
@@ -1044,6 +1118,23 @@ impl App {
             None => match store::stored_password(&profile) {
                 Some(pw) => self.start(profile, Some(pw)),
                 None => {
+                    // Если пароль должен лежать в хранилище ключей, а само
+                    // хранилище недоступно, показывать диалог бессмысленно:
+                    // подключиться без пароля можно, но пользователь увидит
+                    // запрос вместо внятной ошибки.
+                    if profile.password_storage == PasswordStorage::SystemKeyring
+                        && !store::keyring_available()
+                    {
+                        widgets::error_dialog(
+                            Some(&self.window),
+                            "Хранилище ключей недоступно",
+                            "В профиле выбрано хранение пароля в системном \
+                             хранилище ключей, но оно сейчас недоступно.\n\n\
+                             Проверьте, запущен ли агент ключей (seahorse, gnome-keyring, kdewallet), \
+                             или выберите другой способ хранения пароля в редакторе сессии.",
+                        );
+                        return;
+                    }
                     let this = self.clone();
                     let allow_remember = rememberable
                         && profile.password_storage != PasswordStorage::DoNotSave
