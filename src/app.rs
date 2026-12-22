@@ -40,8 +40,8 @@ pub struct App {
     load_error: RefCell<Option<String>>,
     /// Свёрнутые группы (пустая строка — «Без группы»).
     collapsed: RefCell<std::collections::BTreeSet<String>>,
-    /// Зарегистрирован ли значок в области уведомлений.
-    tray_installed: std::cell::Cell<bool>,
+    /// Состояние значка в области уведомлений.
+    tray_state: std::cell::Cell<TrayState>,
     /// Идёт настоящий выход (а не сворачивание в трей).
     quitting: std::cell::Cell<bool>,
 }
@@ -57,6 +57,19 @@ enum TrayState {
     Pending,
     Installed,
     Failed,
+}
+
+/// Асинхронно ждёт результат из `std::sync::mpsc`, не блокируя поток GTK:
+/// канал опрашивается таймером (минимум 1 мс, интервал округляется вверх).
+async fn wait_recv<T>(rx: std::sync::mpsc::Receiver<T>) -> Result<T, ()> {
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        glib::timeout_future_milliseconds(50).await;
+    }
 }
 
 impl App {
@@ -200,7 +213,7 @@ impl App {
             settings: RefCell::new(settings),
             load_error: RefCell::new(load_error),
             collapsed: RefCell::new(collapsed),
-            tray_installed: std::cell::Cell::new(false),
+            tray_state: std::cell::Cell::new(TrayState::Idle),
             quitting: std::cell::Cell::new(false),
         });
 
@@ -822,7 +835,74 @@ impl App {
         }
     }
 
-    /// Прячет окно в область уведомлений.\n    ///\n    /// Возвращает `false`, если значок уже пытались поставить и не удалось\n    /// (или попытка ещё в пути): тогда окно скрывать нельзя, иначе его было\n    /// бы не вернуть. Первая попытка регистрируется асинхронно — синхронное\n    /// ожидание ответа D-Bus подвесило бы интерфейс до 5 секунд.\n    PLACEHOLDER
+    /// Прячет окно в область уведомлений.
+    ///
+    /// Возвращает `false`, если значок уже пытались поставить и не удалось
+    /// (или попытка ещё в пути): тогда окно скрывать нельзя, иначе его было
+    /// бы не вернуть. Первая попытка регистрируется асинхронно — синхронное
+    /// ожидание ответа D-Bus подвесило бы интерфейс до 5 секунд.
+    fn hide_to_tray(self: &Rc<Self>) -> bool {
+        match self.tray_state.get() {
+            TrayState::Installed => {}
+            TrayState::Idle => {
+                // Значок ставим один раз; нажатия в меню приходят из потока
+                // D-Bus, канал переправляет их в основной поток GTK.
+                let (commands, received) = async_channel::unbounded();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("rustdp-tray-install".into())
+                    .spawn(move || {
+                        let _ = tx.send(crate::tray::install("RustDP", commands));
+                    })
+                    .expect("поток установки значка");
+                self.tray_state.set(TrayState::Pending);
+                // Ответ watcher'а ждём не блокируя: синхронное ожидание
+                // подвесило бы интерфейс до 5 секунд. Окно прячем только
+                // когда значок действительно появился; пока попытка в пути
+                // или провалилась, закрытие отклоняется (см. close_request).
+                let this = self.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let result = wait_recv(rx).await;
+                    match result {
+                        Ok(Ok(())) => {
+                            this.tray_state.set(TrayState::Installed);
+                            // Нажатия из меню значка обрабатываем в GTK-потоке.
+                            let receiver = received;
+                            let app = this.clone();
+                            glib::spawn_future_local(async move {
+                                while let Ok(command) = receiver.recv().await {
+                                    app.run_tray_command(command);
+                                }
+                            });
+                            // Пользователь мог передумать, пока шла регистрация.
+                            if !this.quitting.get() && this.window.is_visible() {
+                                this.window.set_visible(false);
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            eprintln!(
+                                "rustdp: значок в области уведомлений недоступен: {error}"
+                            );
+                            this.tray_state.set(TrayState::Failed);
+                        }
+                        Err(_) => {
+                            // Поток умер, не сообщив результат.
+                            eprintln!("rustdp: поток установки значка завершился");
+                            this.tray_state.set(TrayState::Failed);
+                        }
+                    }
+                });
+                // Окно пока не прячем: если регистрация не удастся, его
+                // придётся показать обратно — лучше подождать ответ D-Bus.
+                return false;
+            }
+            // Попытка в пути или провал: окно не скрываем, иначе его
+            // не вернуть.
+            TrayState::Pending | TrayState::Failed => return false,
+        }
+        self.window.set_visible(false);
+        true
+    }
 
     /// Выполняет команду из контекстного меню значка.
     fn run_tray_command(self: &Rc<Self>, command: crate::tray::Command) {
